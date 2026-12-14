@@ -496,7 +496,12 @@ _last_auto = {"text": None}
 DEMO_REPLY_LOGINS = (DEMO_ACTIVE,) + tuple(x[0] for x in DEMO_EXTRA)
 
 
+AUTO_REPLY_ALL = DEV_MODE and os.environ.get("AUTO_REPLY_ALL", "1") == "1"   # 시연 모드: 모든 아티스트 자동 답장
+
+
 def is_demo_idol(idol_id):
+    if AUTO_REPLY_ALL:
+        return True
     return bool(db.execute(f"SELECT 1 FROM users WHERE idol_id=? AND username IN ({','.join('?' * len(DEMO_REPLY_LOGINS))})",
                            (idol_id, *DEMO_REPLY_LOGINS)).fetchone())
 
@@ -530,8 +535,9 @@ def auto_reply(idol_id, kind, content):
             if not idol or not acc:
                 return
             text = auto_reply_text(kind, content) + DEMO_SUFFIX.get(acc["username"], "")
+            # 자동 답장은 아티스트가 직접 쓴 글이 아니므로 활동 글자 수(char_count)에 포함하지 않음
             db.execute("INSERT INTO messages(idol_id,sender,user_id,content,char_count,created_at) VALUES (?,?,?,?,?,?)",
-                       (idol_id, "idol", acc["id"], text, count_chars(text), now()))
+                       (idol_id, "idol", acc["id"], text, 0, now()))
             db.commit()
     except Exception as e:  # noqa
         print("auto_reply error:", e)
@@ -962,7 +968,7 @@ class Handler(BaseHTTPRequestHandler):
                               "ORDER BY i.status='banned', i.id").fetchall()
             order = {login: k for k, login in enumerate(DEMO_REPLY_LOGINS)}
             out = [{"id": r["id"], "name": r["name"], "color": r["color"], "bio": r["bio"] or "", "status": r["status"],
-                    "agency": None, "avatar": avatar_url("idol", r), "demo": r["login"] in order,
+                    "agency": None, "avatar": avatar_url("idol", r), "demo": AUTO_REPLY_ALL or r["login"] in order,
                     "subscribers": db.execute("SELECT COUNT(*) c FROM subscriptions WHERE idol_id=? AND status='active'",
                                               (r["id"],)).fetchone()["c"]} for r in rows]
             out.sort(key=lambda x: (x["status"] != "active", order.get(next((r["login"] for r in rows if r["id"] == x["id"]), ""), 99)))

@@ -16,6 +16,7 @@ _TMP = tempfile.mkdtemp()
 os.environ["DB_PATH"] = os.path.join(_TMP, "test.db")
 os.environ["DEV_MODE"] = "1"
 os.environ["AUTO_REPLY_DELAY"] = "0.1"
+os.environ["AUTO_REPLY_ALL"] = "0"
 os.environ["PORT"] = "8799"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -226,6 +227,26 @@ class PulseTest(unittest.TestCase):
         home = ok("/idol/home", token=h)
         self.assertEqual(home["messages"][-1]["kind"], "deleted")
         self.assertEqual(home["idol"]["activity"]["chars_7d"], 0)  # 지우면 활동 글자 수에서도 빠짐
+
+    def test_auto_reply_all_and_not_counted(self):
+        server.AUTO_REPLY_ALL = True
+        try:
+            f = self.fan("fan_auto")
+            iid = self.ids["지오"]
+            ok(f"/idols/{iid}/subscribe", {}, f)
+            ok("/idol/post", {"content": "안녕"}, self.idol("gio"))
+            before = ok(f"/idols/{iid}", token=f)["idol"]["activity"]["chars_7d"]
+            ok(f"/idols/{iid}/reply", {"content": "밥 먹었어?"}, f)
+            for _ in range(50):
+                msgs = ok(f"/idols/{iid}/messages", token=f)["messages"]
+                if msgs[-1]["sender"] == "idol":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(msgs[-1]["sender"], "idol")                       # 일반 아티스트도 자동 답장
+            after = ok(f"/idols/{iid}", token=f)["idol"]["activity"]["chars_7d"]
+            self.assertEqual(before, after)                                    # 활동 글자 수에는 미포함
+        finally:
+            server.AUTO_REPLY_ALL = False
 
     # ── 관리자 ──
     def test_admin_switch_and_manual_ban(self):
