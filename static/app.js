@@ -205,26 +205,31 @@ function heroArt() {
 async function socialLogin(p) {
   const names = { kakao: '카카오', naver: '네이버', google: '구글' };
   if (S.policy?.providers?.[p]) { location.href = `/auth/${p}/start`; return; }
-  if (!S.policy?.dev_mode) return toast(`${names[p]} 로그인은 준비 중이에요.`);
+  if (!S.policy?.login_test) return toast(`${names[p]} 로그인은 준비 중이에요.`);
   if (!await sheet(`${names[p]} 로그인 키 미설정`, `config.json에 ${names[p]} 개발자 키를 넣으면 실제 ${names[p]} 로그인이 됩니다.\n지금은 테스트 계정으로 들어갈까요?`, '테스트로 계속')) return;
   const r = await api('/auth/demo', { provider: p }); setToken(r.token); go('chats');
 }
 function loginScreen() {
+  // 배포 사이트(테스트 로그인 꺼짐)에서는 키가 설정된 소셜 로그인만 보여주고 '둘러보기'를 숨김
+  const test = !!S.policy?.login_test;
+  const show = p => test || !!S.policy?.providers?.[p];
+  const socials = [
+    show('kakao') && h('button', { cls: 'circle', title: '카카오로 시작', style: 'background:#FEE500', onclick: () => socialLogin('kakao') }, svg('kakao')),
+    show('naver') && h('button', { cls: 'circle', title: '네이버로 시작', style: 'background:#03C75A', onclick: () => socialLogin('naver') }, svg('naver')),
+    show('google') && h('button', { cls: 'circle', title: '구글로 시작', style: 'background:#fff;border:1px solid #e3e3e6', onclick: () => socialLogin('google') }, svg('google')),
+  ].filter(Boolean);
   return h('div', { cls: 'screen' },
     h('div', { cls: 'login-top', style: 'position:relative' }, 'PULSE',
-      h('button', { style: 'position:absolute;right:20px;background:none;border:0;color:#b0b0b5;font-size:14px;cursor:pointer;font-weight:500', onclick: async () => {
+      test && h('button', { style: 'position:absolute;right:20px;background:none;border:0;color:#b0b0b5;font-size:14px;cursor:pointer;font-weight:500', onclick: async () => {
         try { const r = await api('/auth/browse', {}); setToken(r.token); go('chats'); } catch (e) { toast(e.message); }
       } }, '둘러보기')),
     h('div', { cls: 'hero' }, heroArt(),
       h('h2', {}, '지금 펄스에서', h('br'), '최애와 대화를 시작하세요!'),
       h('p', {}, '매일 도착하는 아티스트의 프라이빗 메시지')),
     h('div', { cls: 'social' },
-      h('div', { cls: 'tip' }, '3초만에 시작하기'),
-      h('div', { cls: 'circles' },
-        h('button', { cls: 'circle', title: '카카오로 시작', style: 'background:#FEE500', onclick: () => socialLogin('kakao') }, svg('kakao')),
-        h('button', { cls: 'circle', title: '네이버로 시작', style: 'background:#03C75A', onclick: () => socialLogin('naver') }, svg('naver')),
-        h('button', { cls: 'circle', title: '구글로 시작', style: 'background:#fff;border:1px solid #e3e3e6', onclick: () => socialLogin('google') }, svg('google'))),
-      h('button', { cls: 'email-btn', onclick: () => go('login-id') }, svg('mail'), '아이디(이메일)로 로그인'),
+      socials.length && h('div', { cls: 'tip' }, '3초만에 시작하기'),
+      socials.length && h('div', { cls: 'circles' }, socials),
+      h('button', { cls: socials.length ? 'email-btn' : 'btn', style: socials.length ? '' : 'max-width:290px', onclick: () => go('login-id') }, socials.length && svg('mail'), '아이디(이메일)로 로그인'),
       h('div', { cls: 'links' }, h('button', { onclick: () => go('signup') }, '회원가입'), h('span', {}, '|'),
         h('button', { onclick: () => sheet('문의하기', '서비스 문의는 운영팀 이메일로 보내주세요.', '닫기', null) }, '문의하기'))));
 }

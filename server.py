@@ -17,12 +17,16 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urlparse, parse_qs, quote
 
 PORT = int(os.environ.get("PORT", "8000"))
-DEV_MODE = os.environ.get("DEV_MODE", "1") == "1"   # 시간 이동/초기화/데모 소셜로그인
+DEV_MODE = os.environ.get("DEV_MODE", "1") == "1"   # 시간 이동/초기화/시연 모드/자동 답장
+LOGIN_TEST = os.environ.get("LOGIN_TEST", "1" if DEV_MODE else "0") == "1"   # 키 없는 소셜 로그인 → 테스트 계정, '둘러보기'
+
 DAY = 86400
+KST = timezone(timedelta(hours=9))   # 서버가 어느 나라에 있든 한국 시간으로 표시
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE, "data.db")
 STATIC = os.path.join(BASE, "static")
@@ -303,8 +307,8 @@ def has_bad(text):
 
 
 def fmt_time(ts):
-    lt = time.localtime(ts)
-    return f"{'오전' if lt.tm_hour < 12 else '오후'} {lt.tm_hour % 12 or 12}:{lt.tm_min:02d}"
+    lt = datetime.fromtimestamp(ts, KST)
+    return f"{'오전' if lt.hour < 12 else '오후'} {lt.hour % 12 or 12}:{lt.minute:02d}"
 
 
 def profanity_strike(u, idol_id, t):
@@ -881,9 +885,12 @@ class Handler(BaseHTTPRequestHandler):
         if not n:
             return {}
         try:
-            return json.loads(self.rfile.read(n).decode())
+            data = json.loads(self.rfile.read(n).decode())
         except ValueError:
             raise ApiError(400, "잘못된 요청 형식입니다.")
+        if not isinstance(data, dict):
+            raise ApiError(400, "잘못된 요청 형식입니다.")
+        return data
 
     def user(self, role=None):
         auth = self.headers.get("Authorization", "")
@@ -924,6 +931,9 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as e:
             db.rollback()
             self.send_json(e.code, {"error": e.msg})
+        except (ValueError, TypeError, AttributeError):
+            db.rollback()
+            self.send_json(400, {"error": "요청 값이 올바르지 않습니다."})
         except Exception as e:  # noqa
             db.rollback()
             self.send_json(500, {"error": f"서버 오류: {e}"})
@@ -932,7 +942,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("", "/"):
             path = "/index.html"
         full = os.path.normpath(os.path.join(STATIC, path.lstrip("/")))
-        if not full.startswith(STATIC) or not os.path.isfile(full):
+        if os.path.commonpath([full, STATIC]) != STATIC or not os.path.isfile(full):
             full = os.path.join(STATIC, "index.html")
         ctype = {".html": "text/html; charset=utf-8", ".js": "application/javascript", ".css": "text/css",
                  ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}.get(
@@ -1034,7 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── 공통 / 인증 ──
         if parts == ["policy"]:
-            return {**policy(), "dev_mode": DEV_MODE, "now": t,
+            return {**policy(), "dev_mode": DEV_MODE, "login_test": LOGIN_TEST, "now": t,
                     "providers": {p: provider_ready(p) for p in OAUTH}}
 
         if parts in (["signup"], ["login"]) and P:
@@ -1113,7 +1123,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if parts == ["auth", "demo"] and P:
             provider = b.get("provider")
-            if not DEV_MODE or provider not in OAUTH:
+            if not LOGIN_TEST or provider not in OAUTH:
                 raise ApiError(404, "not found")
             token = self.social_login(provider, "demo", f"{PROVIDER_NAMES[provider]} 테스트 사용자")
             return {"token": token, "role": "fan"}
@@ -1399,8 +1409,7 @@ class Handler(BaseHTTPRequestHandler):
 
             # ── 최근 14일 일별 추이 (서버 시간 기준 날짜) ──
             def day_key(ts):
-                lt = time.localtime(ts)
-                return f"{lt.tm_year:04d}-{lt.tm_mon:02d}-{lt.tm_mday:02d}"
+                return datetime.fromtimestamp(ts, KST).strftime("%Y-%m-%d")
             days = [day_key(t - k * DAY) for k in range(13, -1, -1)]
             daily = {d: {"date": d, "idol_msgs": 0, "fan_msgs": 0, "new_subs": 0, "sales": 0, "refunds": 0,
                          "refund_amount": 0, "signups": 0, "profanity": 0} for d in days}
