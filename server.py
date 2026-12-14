@@ -388,19 +388,18 @@ def seed_demo(t):
     apply_demo_avatar()
 
 
-DEMO_AVATAR = os.path.join(STATIC, "demo", "jungsoon.png")
+DEMO_AVATARS = {DEMO_ACTIVE: "jungsoon.png", DEMO_BANNED: "jungsoon.png", "eunyool": "eunyool.png"}
 
 
 def apply_demo_avatar():
-    """시연 아티스트 '중순' 프로필 사진(돼지 캐릭터) 적용 — 사진이 없을 때만"""
-    if not os.path.isfile(DEMO_AVATAR):
-        return
-    with open(DEMO_AVATAR, "rb") as f:
-        img = f.read()
-    for login in (DEMO_ACTIVE, DEMO_BANNED):
+    """시연 아티스트 프로필 사진 적용 (중순=돼지 캐릭터, 은율=사진) — 사진이 없을 때만"""
+    for login, fname in DEMO_AVATARS.items():
+        path = os.path.join(STATIC, "demo", fname)
         u = db.execute("SELECT id, idol_id FROM users WHERE username=?", (login,)).fetchone()
-        if not u:
+        if not u or not os.path.isfile(path):
             continue
+        with open(path, "rb") as f:
+            img = f.read()
         db.execute("UPDATE idols SET avatar=?, avatar_ver=avatar_ver+1 WHERE id=? AND avatar IS NULL", (img, u["idol_id"]))
         db.execute("UPDATE users SET avatar=?, avatar_ver=avatar_ver+1 WHERE id=? AND avatar IS NULL", (img, u["id"]))
 
