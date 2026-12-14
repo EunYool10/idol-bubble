@@ -113,9 +113,25 @@ async function switchSheet() {
 /* ───────── 시연 모드: 역할 선택 ───────── */
 const isDemo = () => { try { return sessionStorage.getItem('pulse_demo') === '1'; } catch (e) { return false; } };
 const ROLE_NAME = { fan: '일반인', idol: '아티스트', admin: '관리자' };
-async function enterDemo(role) {
+async function chooseArtist() {
+  let list = [];
+  try { list = (await api('/demo/artists')).artists; } catch (e) { return toast(e.message); }
+  const d = h('div', { cls: 'dim', onclick: e => e.target === d && d.remove() });
+  d.append(h('div', { cls: 'sheet', style: 'padding:22px 0 16px;max-height:82vh;overflow-y:auto' },
+    h('h3', { style: 'padding:0 20px' }, '어떤 아티스트로 볼까요?'),
+    h('p', { style: 'padding:0 20px;margin-bottom:8px' }, '고른 아티스트 계정으로 메시지를 보내고 팬들의 답장을 확인해요.'),
+    list.map(a => h('div', { cls: 'item' + (a.status === 'active' ? '' : ' off'), style: a.status === 'active' ? '' : 'opacity:.45;cursor:not-allowed', onclick: () => {
+      if (a.status !== 'active') return toast('정지된 아티스트는 선택할 수 없어요');
+      d.remove(); enterDemo('idol', a.id);
+    } }, avatar(a, 46), h('div', { cls: 'mid' }, h('div', { cls: 't', style: 'font-weight:700;display:flex;gap:6px;align-items:center' }, a.name,
+        a.demo && a.status === 'active' && h('span', { cls: 'tag blue' }, '자동 답장'), a.status !== 'active' && h('span', { cls: 'tag red' }, '정지')),
+      h('div', { cls: 's' }, a.bio || `구독자 ${a.subscribers}명`)), h('div', { cls: 'r', style: 'font-size:20px' }, '›')))));
+  document.body.append(d);
+}
+async function enterDemo(role, idolId) {
+  if (role === 'idol' && !idolId) return chooseArtist();
   try {
-    const r = await api('/auth/demo-as', { role });
+    const r = await api('/auth/demo-as', { role, idol_id: idolId });
     setToken(r.token); localStorage.removeItem('admin_token');
     try { sessionStorage.setItem('pulse_demo', '1'); } catch (e) { /* 무시 */ }
     if (role === 'fan') {
@@ -137,10 +153,10 @@ function demoPickScreen() {
       h('img', { src: '/icon-192.png', alt: '', width: 64, height: 64, style: 'border-radius:18px' }),
       h('div', { cls: 'demo-badge' }, '시연 모드'),
       h('h2', {}, '어떤 화면으로 볼까요?'),
-      h('p', {}, '시연 아티스트 ‘중순’으로 모든 기능을 체험할 수 있어요')),
+      h('p', {}, '팬 · 아티스트 · 관리자 화면을 모두 체험할 수 있어요')),
     h('div', { cls: 'demo-list' },
       card('fan', '팬', 'linear-gradient(135deg,#ffd84d,#ffb800)', '일반인 (팬)', '중순의 메시지를 받고 답장해요. 보내면 중순이 자동으로 답장해요. 정지된 방과 환불 내역도 볼 수 있어요.', '추천'),
-      card('idol', '중', 'linear-gradient(135deg,#7c6cff,#ff6b9a)', '아티스트 (중순)', '중순 계정으로 팬들에게 메시지를 보내요. 정지까지 남은 시간과 팬들의 답장을 확인해요.'),
+      card('idol', '★', 'linear-gradient(135deg,#7c6cff,#ff6b9a)', '아티스트', '중순·은율·예찬 등 원하는 아티스트를 골라 팬들에게 메시지를 보내요. 정지까지 남은 시간과 팬들의 답장도 확인해요.'),
       card('admin', 'A', 'linear-gradient(135deg,#2b2d36,#111218)', '관리자', '잠수 감시 대시보드, 아티스트·소속사 정지와 환불, 정책 변경과 시간 이동 테스트를 해요.')),
     h('button', { cls: 'link', style: 'margin:8px auto 30px;display:block', onclick: () => { try { sessionStorage.removeItem('pulse_demo'); } catch (e) { /* 무시 */ } go('login'); } }, '실제 로그인 화면으로 가기'));
 }
@@ -148,7 +164,8 @@ function demoPickScreen() {
 function adminBar() {
   if (isDemo() && S.me && !adminToken()) {
     document.body.style.setProperty('--bt', '34px');
-    return h('div', { cls: 'admin-bar demo' }, h('span', {}, `시연 모드 · ${ROLE_NAME[S.me.role] || ''} 화면`), h('button', { onclick: pickRole }, '역할 바꾸기'));
+    return h('div', { cls: 'admin-bar demo' }, h('span', {}, `시연 모드 · ${S.me.role === 'idol' ? S.me.name : ROLE_NAME[S.me.role] || ''} 화면`),
+      S.me.role === 'idol' && h('button', { onclick: chooseArtist }, '다른 아티스트'), h('button', { onclick: pickRole }, '역할 바꾸기'));
   }
   if (!adminToken() || !S.me || S.me.role === 'admin') { document.body.style.setProperty('--bt', '0px'); return null; }
   document.body.style.setProperty('--bt', '34px');

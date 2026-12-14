@@ -169,6 +169,14 @@ class PulseTest(unittest.TestCase):
         self.assertEqual((roles["idol"]["role"], roles["idol"]["name"]), ("idol", "중순"))
         self.assertEqual(roles["admin"]["role"], "admin")
         self.assertEqual(call("/auth/demo-as", {"role": "x"})[0], 400)
+        artists = ok("/demo/artists")["artists"]
+        names = [x["name"] for x in artists if x["status"] == "active"]
+        self.assertEqual(names[:3], ["중순", "은율", "예찬"])
+        yechan = next(x for x in artists if x["name"] == "예찬")
+        tok = ok("/auth/demo-as", {"role": "idol", "idol_id": yechan["id"]})["token"]
+        self.assertEqual(ok("/me", token=tok)["name"], "예찬")
+        banned = next(x for x in artists if x["status"] == "banned")
+        self.assertEqual(call("/auth/demo-as", {"role": "idol", "idol_id": banned["id"]})[0], 403)
 
     def test_profanity_masked(self):
         f = self.fan("fan_mask")

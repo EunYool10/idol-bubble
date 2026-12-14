@@ -954,6 +954,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, "시연 계정이 없습니다.")
             return {"token": new_session(row["id"]), "role": "fan"}
 
+        if parts == ["demo", "artists"]:
+            # 시연 모드 아티스트 선택 목록 (시연 아티스트 먼저)
+            if not DEV_MODE:
+                raise ApiError(404, "not found")
+            rows = db.execute("SELECT i.*, u.username login FROM idols i JOIN users u ON u.idol_id=i.id AND u.role='idol' "
+                              "ORDER BY i.status='banned', i.id").fetchall()
+            order = {login: k for k, login in enumerate(DEMO_REPLY_LOGINS)}
+            out = [{"id": r["id"], "name": r["name"], "color": r["color"], "bio": r["bio"] or "", "status": r["status"],
+                    "agency": None, "avatar": avatar_url("idol", r), "demo": r["login"] in order,
+                    "subscribers": db.execute("SELECT COUNT(*) c FROM subscriptions WHERE idol_id=? AND status='active'",
+                                              (r["id"],)).fetchone()["c"]} for r in rows]
+            out.sort(key=lambda x: (x["status"] != "active", order.get(next((r["login"] for r in rows if r["id"] == x["id"]), ""), 99)))
+            return {"artists": out}
+
         if parts == ["auth", "demo-as"] and P:
             # 시연 모드 역할 선택: 일반인(시연 팬) / 아티스트(중순) / 관리자
             if not DEV_MODE:
@@ -962,10 +976,15 @@ class Handler(BaseHTTPRequestHandler):
             if role == "fan":
                 row = db.execute("SELECT id FROM users WHERE username=?", (DEMO_FAN,)).fetchone()
             elif role == "idol":
-                row = db.execute("SELECT u.id FROM users u JOIN idols i ON i.id=u.idol_id "
-                                 "WHERE u.username=? AND i.status='active'", (DEMO_ACTIVE,)).fetchone()
+                # idol_id를 주면 그 아티스트, 없으면 중순
+                if b.get("idol_id"):
+                    row = db.execute("SELECT u.id FROM users u JOIN idols i ON i.id=u.idol_id "
+                                     "WHERE u.role='idol' AND i.id=? AND i.status='active'", (int(b["idol_id"]),)).fetchone()
+                else:
+                    row = db.execute("SELECT u.id FROM users u JOIN idols i ON i.id=u.idol_id "
+                                     "WHERE u.username=? AND i.status='active'", (DEMO_ACTIVE,)).fetchone()
                 if not row:
-                    raise ApiError(403, "시연 아티스트 '중순'이 정지된 상태예요. 관리자 > 데이터 초기화 후 다시 시도하세요.")
+                    raise ApiError(403, "정지된 아티스트예요. 다른 아티스트를 고르거나 관리자 > 데이터 초기화 후 다시 시도하세요.")
             elif role == "admin":
                 if self.client_address[0] not in ("127.0.0.1", "::1"):
                     raise ApiError(403, "관리자 시연은 서버 PC에서만 가능해요. 다른 기기에서는 관리자 계정으로 로그인하세요.")
