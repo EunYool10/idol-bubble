@@ -226,7 +226,7 @@ td{padding:10px;border-bottom:1px solid #f3f3f5;vertical-align:middle}
 .ad-head-r{display:flex;align-items:center;gap:10px}
 .ad-time{display:inline-flex;align-items:center;gap:6px;background:#fff;border:1px solid #e4e4e7;border-radius:999px;padding:7px 12px;font-size:12.5px;color:#52525b}
 .ad-main{padding:18px 34px 60px}
-.ad-kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px;margin-bottom:16px}
+.ad-kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px;margin-bottom:16px}
 .ad-kpi{background:#fff;border-radius:16px;padding:18px;display:flex;gap:14px;align-items:flex-start;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 .ad-kpi-ic{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;flex:none}
 .ad-kpi span{font-size:12.5px;color:#71717a}.ad-kpi b{display:block;font-size:22px;letter-spacing:-.6px;margin-top:3px}.ad-kpi em{display:block;font-style:normal;font-size:11.5px;color:#a1a1aa;margin-top:3px}
@@ -357,6 +357,41 @@ mark{background:#ffe66b;color:inherit;border-radius:3px;padding:0 1px}
 .m.bot .b.bot-b:before{border-right-color:#ffc9c9!important}
 .composer textarea:disabled{color:var(--red)}
 .composer textarea:disabled::placeholder{color:var(--red);opacity:.8}
+
+
+/* 관리자: 표 · 차트 · 요약 */
+.ad-cols3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.ad-cols3 .ad-card{margin-bottom:16px;min-width:0}
+.ad-kpi em{display:block;font-style:normal;font-size:11.5px;color:#a1a1aa;margin-top:3px}
+.ad-kpi em.up{color:#15803d}.ad-kpi em.down{color:#dc2626}
+.ad-mini-kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;margin-bottom:16px}
+.ad-mini-kpis div{background:#fff;border-radius:12px;padding:12px 14px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.ad-mini-kpis span{display:block;font-size:12px;color:#71717a}.ad-mini-kpis b{display:block;font-size:17px;margin-top:3px;letter-spacing:-.3px}
+.ad-badge{margin-left:auto;background:#ff3b30;color:#fff;font-size:10.5px;font-weight:700;min-width:18px;height:18px;border-radius:9px;display:inline-grid;place-items:center;padding:0 5px}
+.dt-tools{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.dt-search{flex:0 1 260px;height:34px;border:1px solid #e4e4e7;border-radius:9px;padding:0 12px;font-size:13px;outline:none;background:#fff}
+.dt-search:focus{border-color:#18181b}
+.dt-info{font-size:12.5px;color:#a1a1aa;margin-right:auto}
+.dt-scroll{overflow-x:auto;margin:0 -22px;padding:0 22px}
+.dt-more{text-align:center;margin-top:10px}
+.ad-table th.sortable{cursor:pointer;user-select:none}.ad-table th.sortable:hover{color:#18181b}
+.ad-table th.num,.ad-table td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.ad-table td{font-size:13px}
+.ad-msg{display:inline-block;max-width:420px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+.ad-msg.del{color:#a1a1aa;text-decoration:line-through}
+.ad-pill.blue{background:#eaf2fd;color:#1d5fae}
+.bc{position:relative}
+.bc-svg{width:100%;height:auto;display:block;overflow:visible}
+.bc-grid{stroke:#f1f1f4;stroke-width:1}
+.bc-ax{font-size:11px;fill:#71717a;font-family:inherit}
+.bc-hit{fill:transparent;cursor:default}.bc-hit.on{fill:rgba(0,0,0,.04)}
+.bc-tip{display:none;position:absolute;top:22px;width:150px;background:#18181b;color:#fff;border-radius:10px;padding:9px 11px;font-size:12px;pointer-events:none;z-index:2;box-shadow:0 6px 18px rgba(0,0,0,.2)}
+.bc-tip b{display:block;margin-bottom:4px;font-size:12px}
+.bc-tip div{display:flex;align-items:center;gap:6px;color:#d4d4d8}.bc-tip div span{margin-left:auto;color:#fff;font-weight:700}
+.bc-tip i,.bc-legend i{display:inline-block;width:9px;height:9px;border-radius:3px}
+.bc-legend{display:flex;gap:14px;font-size:12px;color:#52525b;margin:-4px 0 6px}
+.bc-legend span{display:inline-flex;align-items:center;gap:6px}
+@media (max-width:1200px){.ad-cols3{grid-template-columns:1fr}}
 
 /* 공용 */
 .toast{position:fixed;bottom:100px;left:50%;transform:translateX(-50%);background:rgba(30,30,34,.92);color:#fff;padding:11px 18px;border-radius:22px;font-size:13.5px;z-index:99;max-width:90%;text-align:center}

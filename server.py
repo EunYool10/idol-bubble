@@ -1268,9 +1268,83 @@ class Handler(BaseHTTPRequestHandler):
             users = [dict(r) for r in db.execute(
                 "SELECT u.id, u.username, u.display_name, u.provider, u.created_at, "
                 "(SELECT COUNT(*) FROM subscriptions s WHERE s.user_id=u.id AND s.status='active') subs, "
+                "(SELECT COUNT(*) FROM subscriptions s WHERE s.user_id=u.id) subs_total, "
+                "(SELECT COALESCE(SUM(amount),0) FROM subscriptions s WHERE s.user_id=u.id) spent, "
+                "(SELECT COALESCE(SUM(amount),0) FROM refunds r WHERE r.user_id=u.id) refunded, "
+                "(SELECT COUNT(*) FROM messages m WHERE m.user_id=u.id AND m.sender='fan') msgs, "
+                "(SELECT MAX(created_at) FROM messages m WHERE m.user_id=u.id AND m.sender='fan') last_active, "
                 "(SELECT COUNT(*) FROM profanity_log p WHERE p.user_id=u.id) profanity, u.muted_until "
-                "FROM users u WHERE role='fan' ORDER BY u.id DESC LIMIT 200").fetchall()]
+                "FROM users u WHERE role='fan' ORDER BY u.id DESC LIMIT 500").fetchall()]
+
+            # ── 아티스트별 성과 (실데이터) ──
+            w7 = t - 7 * DAY
+            for i in idols:
+                iid = i["id"]
+                i["stats"] = {
+                    "subs_total": q("SELECT COUNT(*) FROM subscriptions WHERE idol_id=?", iid),
+                    "revenue_active": q("SELECT COALESCE(SUM(amount),0) FROM subscriptions WHERE idol_id=? AND status='active'", iid),
+                    "revenue_total": q("SELECT COALESCE(SUM(amount),0) FROM subscriptions WHERE idol_id=?", iid),
+                    "refunded": q("SELECT COALESCE(SUM(amount),0) FROM refunds WHERE idol_id=?", iid),
+                    "idol_msgs_7d": q("SELECT COUNT(*) FROM messages WHERE idol_id=? AND sender='idol' AND deleted=0 AND created_at>?", iid, w7),
+                    "fan_msgs_7d": q("SELECT COUNT(*) FROM messages WHERE idol_id=? AND sender='fan' AND deleted=0 AND created_at>?", iid, w7),
+                    "active_fans_7d": q("SELECT COUNT(DISTINCT user_id) FROM messages WHERE idol_id=? AND sender='fan' AND created_at>?", iid, w7),
+                    "last_idol_msg": q("SELECT MAX(created_at) FROM messages WHERE idol_id=? AND sender='idol' AND deleted=0 AND char_count>0", iid),
+                    "profanity": q("SELECT COUNT(*) FROM profanity_log WHERE idol_id=?", iid),
+                }
+            for a in agencies:
+                a["subscribers"] = q("SELECT COUNT(*) FROM subscriptions s JOIN idols i ON i.id=s.idol_id WHERE i.agency_id=? AND s.status='active'", a["id"])
+                a["revenue"] = q("SELECT COALESCE(SUM(s.amount),0) FROM subscriptions s JOIN idols i ON i.id=s.idol_id WHERE i.agency_id=? AND s.status='active'", a["id"])
+                a["refunded"] = q("SELECT COALESCE(SUM(r.amount),0) FROM refunds r JOIN idols i ON i.id=r.idol_id WHERE i.agency_id=?", a["id"])
+
+            # ── 최근 14일 일별 추이 (서버 시간 기준 날짜) ──
+            def day_key(ts):
+                lt = time.localtime(ts)
+                return f"{lt.tm_year:04d}-{lt.tm_mon:02d}-{lt.tm_mday:02d}"
+            days = [day_key(t - k * DAY) for k in range(13, -1, -1)]
+            daily = {d: {"date": d, "idol_msgs": 0, "fan_msgs": 0, "new_subs": 0, "sales": 0, "refunds": 0,
+                         "refund_amount": 0, "signups": 0, "profanity": 0} for d in days}
+            since = t - 15 * DAY
+
+            def bucket(sql, field, mode="count"):
+                for r in db.execute(sql, (since,)).fetchall():
+                    k = day_key(r[0])
+                    if k in daily:
+                        daily[k][field] += (r[1] if mode == "sum" else 1)
+            bucket("SELECT created_at FROM messages WHERE sender='idol' AND created_at>?", "idol_msgs")
+            bucket("SELECT created_at FROM messages WHERE sender='fan' AND created_at>?", "fan_msgs")
+            bucket("SELECT started_at FROM subscriptions WHERE started_at>?", "new_subs")
+            bucket("SELECT started_at, amount FROM subscriptions WHERE started_at>?", "sales", "sum")
+            bucket("SELECT created_at FROM refunds WHERE created_at>?", "refunds")
+            bucket("SELECT created_at, amount FROM refunds WHERE created_at>?", "refund_amount", "sum")
+            bucket("SELECT created_at FROM users WHERE role='fan' AND created_at>?", "signups")
+            bucket("SELECT created_at FROM profanity_log WHERE created_at>?", "profanity")
+
+            subscriptions = [dict(r) for r in db.execute(
+                "SELECT s.id, s.amount, s.status, s.started_at, s.expires_at, s.ended_at, i.name idol, "
+                "COALESCE(u.display_name, u.username) fan FROM subscriptions s JOIN idols i ON i.id=s.idol_id "
+                "JOIN users u ON u.id=s.user_id ORDER BY s.started_at DESC LIMIT 300").fetchall()]
+            refunds = [dict(r) for r in db.execute(
+                "SELECT r.id, r.amount, r.reason, r.created_at, i.name idol, COALESCE(u.display_name, u.username) fan "
+                "FROM refunds r JOIN idols i ON i.id=r.idol_id JOIN users u ON u.id=r.user_id "
+                "ORDER BY r.created_at DESC LIMIT 300").fetchall()]
+            recent_msgs = [dict(r) for r in db.execute(
+                "SELECT m.id, m.sender, m.kind, m.content, m.deleted, m.edited_at, m.char_count, m.created_at, i.name idol, "
+                "COALESCE(u.display_name, u.username) who FROM messages m JOIN idols i ON i.id=m.idol_id "
+                "LEFT JOIN users u ON u.id=m.user_id ORDER BY m.created_at DESC LIMIT 200").fetchall()]
+            profanity = [dict(r) for r in db.execute(
+                "SELECT p.created_at, i.name idol, COALESCE(u.display_name, u.username) fan, u.id user_id "
+                "FROM profanity_log p LEFT JOIN idols i ON i.id=p.idol_id JOIN users u ON u.id=p.user_id "
+                "ORDER BY p.created_at DESC LIMIT 200").fetchall()]
+            w14 = t - 14 * DAY
+            prev = {"sales_7d": q("SELECT COALESCE(SUM(amount),0) FROM subscriptions WHERE started_at>?", w7),
+                    "sales_prev_7d": q("SELECT COALESCE(SUM(amount),0) FROM subscriptions WHERE started_at>? AND started_at<=?", w14, w7),
+                    "msgs_7d": q("SELECT COUNT(*) FROM messages WHERE sender IN ('idol','fan') AND created_at>?", w7),
+                    "msgs_prev_7d": q("SELECT COUNT(*) FROM messages WHERE sender IN ('idol','fan') AND created_at>? AND created_at<=?", w14, w7),
+                    "signups_7d": q("SELECT COUNT(*) FROM users WHERE role='fan' AND created_at>?", w7),
+                    "signups_prev_7d": q("SELECT COUNT(*) FROM users WHERE role='fan' AND created_at>? AND created_at<=?", w14, w7)}
             return {
+                "daily": [daily[d] for d in days], "trend": prev,
+                "subscriptions": subscriptions, "refunds": refunds, "recent_messages": recent_msgs, "profanity": profanity,
                 "now": t, "offset_days": float(setting("time_offset", 0)) / DAY, "policy": policy(),
                 "dev_mode": DEV_MODE,
                 "stats": {
@@ -1280,7 +1354,15 @@ class Handler(BaseHTTPRequestHandler):
                     "refunded": q("SELECT COALESCE(SUM(amount),0) FROM refunds"),
                     "idols_active": q("SELECT COUNT(*) FROM idols WHERE status='active'"),
                     "idols_banned": q("SELECT COUNT(*) FROM idols WHERE status='banned'"),
-                    "messages_today": q("SELECT COUNT(*) FROM messages WHERE created_at>?", t - DAY),
+                    "messages_today": q("SELECT COUNT(*) FROM messages WHERE sender IN ('idol','fan') AND created_at>?", t - DAY),
+                    "refund_count": q("SELECT COUNT(*) FROM refunds"),
+                    "subs_total": q("SELECT COUNT(*) FROM subscriptions"),
+                    "sales_total": q("SELECT COALESCE(SUM(amount),0) FROM subscriptions"),
+                    "muted_now": q("SELECT COUNT(*) FROM users WHERE muted_until>?", t),
+                    "profanity_7d": q("SELECT COUNT(*) FROM profanity_log WHERE created_at>?", t - 7 * DAY),
+                    "agencies_banned": q("SELECT COUNT(*) FROM agencies WHERE status='banned'"),
+                    "at_risk": sum(1 for i in idols if i["status"] == "active" and i["activity"]["chars_7d"] < i["activity"]["min_chars"]
+                                   and i["activity"]["deadline"] - t < 2 * DAY),
                 },
                 "idols": idols, "agencies": agencies, "users": users,
                 "audit": [dict(r) for r in db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100").fetchall()],

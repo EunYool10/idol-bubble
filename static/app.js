@@ -873,55 +873,178 @@ const AI = {
   msg: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4A1.5 1.5 0 0 1 4 14.5z"/>',
   ban: '<circle cx="12" cy="12" r="8.5"/><path d="m6 6 12 12"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  doc: '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h5M10 16h5"/>',
+  billing: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M3 10h18M7 15h4"/>',
 };
 const aIcon = (n, size = 18) => { const s = document.createElement('span'); s.style.cssText = `display:inline-grid;place-items:center;width:${size}px;height:${size}px;flex:none`; s.innerHTML = `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${AI[n]}</svg>`; return s; };
 
+/* ── 관리자 공용: 정렬·검색·CSV 표 ── */
+function dataTable({ cols, rows, search = true, csv = null, empty = '데이터가 없습니다.', pageSize = 50, initialSort = null }) {
+  let q = '', sortKey = initialSort?.[0] ?? null, dir = initialSort?.[1] ?? -1, shown = pageSize;
+  const valOf = (c, r) => (c.value ? c.value(r) : r[c.key]);
+  const wrap = h('div', { cls: 'dt' });
+  const info = h('span', { cls: 'dt-info' });
+  const inp = search ? h('input', { cls: 'dt-search', placeholder: '표에서 검색', oninput: e => { q = e.target.value.trim().toLowerCase(); shown = pageSize; draw(); } }) : null;
+  const tools = h('div', { cls: 'dt-tools' }, inp, info, csv && h('button', { cls: 'ad-btn ghost', onclick: () => {
+    const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const lines = [cols.filter(c => c.label).map(c => esc(c.label)).join(','), ...filtered().map(r => cols.filter(c => c.label).map(c => esc(c.csv ? c.csv(r) : valOf(c, r))).join(','))];
+    const a = h('a', { href: URL.createObjectURL(new Blob(['﻿' + lines.join('\n')], { type: 'text/csv;charset=utf-8' })), download: `${csv}.csv` });
+    document.body.append(a); a.click(); a.remove();
+  } }, aIcon('doc', 15), 'CSV'));
+  const table = h('table', { cls: 'ad-table' });
+  const more = h('div', { cls: 'dt-more' });
+  function filtered() {
+    let list = rows;
+    if (q) list = list.filter(r => cols.some(c => String(c.csv ? c.csv(r) : valOf(c, r) ?? '').toLowerCase().includes(q)));
+    if (sortKey != null) {
+      const c = cols[sortKey];
+      list = [...list].sort((a, b) => { const x = valOf(c, a), y = valOf(c, b); return (x == null) - (y == null) || (x > y ? 1 : x < y ? -1 : 0) * dir; });
+    }
+    return list;
+  }
+  function draw() {
+    const list = filtered();
+    info.textContent = `${list.length.toLocaleString()}건`;
+    table.replaceChildren(h('tr', {}, cols.map((c, k) => h('th', { cls: (c.num ? 'num ' : '') + (c.sortable === false ? '' : 'sortable'), onclick: () => {
+        if (c.sortable === false) return; dir = sortKey === k ? -dir : -1; sortKey = k; draw();
+      } }, c.label, sortKey === k ? (dir > 0 ? ' ▲' : ' ▼') : ''))),
+      ...(list.length ? list.slice(0, shown).map(r => h('tr', {}, cols.map(c => h('td', { cls: c.num ? 'num' : '' }, c.render ? c.render(r) : (valOf(c, r) ?? '-')))))
+        : [h('tr', {}, h('td', { colspan: cols.length, cls: 'ad-empty' }, q ? `'${q}' 검색 결과가 없습니다.` : empty))]));
+    more.replaceChildren(list.length > shown ? h('button', { cls: 'ad-btn ghost', onclick: () => { shown += pageSize; draw(); } }, `더 보기 (${(list.length - shown).toLocaleString()}건 남음)`) : '');
+  }
+  draw();
+  wrap.append(tools, h('div', { cls: 'dt-scroll' }, table), more);
+  return wrap;
+}
+
+/* ── 관리자 공용: 일별 막대 차트 (SVG, 단일 축, 호버 툴팁) ── */
+function barChart({ data, series, height = 200, fmt = v => v.toLocaleString(), xLabel = d => d.date.slice(5).replace('-', '/') }) {
+  const W = 380, H = height, L = 40, R = 6, T = 10, B = 24;   // 카드 폭(약 380px)에 맞춰 글자가 실제 크기로 보이게
+  const totals = data.map(d => series.reduce((s, x) => s + (d[x.key] || 0), 0));
+  const rawMax = Math.max(1, ...totals);
+  const step = Math.pow(10, Math.floor(Math.log10(rawMax)));
+  const max = Math.ceil(rawMax / step) * step || 1;
+  const bw = (W - L - R) / data.length, barW = Math.max(6, Math.min(18, bw * 0.62));
+  const y = v => T + (H - T - B) * (1 - v / max);
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs, txt) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (txt != null) e.textContent = txt; return e; };
+  const svg = el('svg', { viewBox: `0 0 ${W} ${H}`, class: 'bc-svg', role: 'img' });
+  for (const g of [0, max / 2, max]) {
+    svg.append(el('line', { x1: L, x2: W - R, y1: y(g), y2: y(g), class: 'bc-grid' }));
+    svg.append(el('text', { x: L - 6, y: y(g) + 4, class: 'bc-ax', 'text-anchor': 'end' }, fmt(Math.round(g))));
+  }
+  const tip = h('div', { cls: 'bc-tip' });
+  const box = h('div', { cls: 'bc' });
+  data.forEach((d, k) => {
+    const cx = L + bw * k + bw / 2;
+    let acc = 0;
+    const segs = series.map(s => ({ s, v: d[s.key] || 0 })).filter(x => x.v > 0);
+    segs.forEach((x, n) => {
+      const y0 = y(acc), y1 = y(acc + x.v);
+      const top = n === segs.length - 1;
+      const hgt = Math.max(1, y0 - y1 - (n > 0 ? 2 : 0));
+      svg.append(el('rect', { x: cx - barW / 2, y: y1, width: barW, height: hgt, rx: top ? 4 : 0, fill: x.s.color }));
+      if (top && hgt > 4) svg.append(el('rect', { x: cx - barW / 2, y: y1 + 4, width: barW, height: Math.max(0, hgt - 4), fill: x.s.color }));
+      acc += x.v;
+    });
+    const lstep = Math.ceil(data.length / 5);
+    if ((k % lstep === 0 && k <= data.length - 1 - lstep / 2) || k === data.length - 1) svg.append(el('text', { x: cx, y: H - 8, class: 'bc-ax', 'text-anchor': 'middle' }, xLabel(d)));
+    const hit = el('rect', { x: L + bw * k, y: T, width: bw, height: H - T - B, class: 'bc-hit' });
+    hit.addEventListener('mouseenter', () => {
+      hit.classList.add('on');
+      tip.replaceChildren(h('b', {}, d.date.replace(/-/g, '.')), ...series.map(s => h('div', {}, h('i', { style: `background:${s.color}` }), `${s.label} `, h('span', {}, fmt(d[s.key] || 0)))));
+      tip.style.display = 'block';
+      const pct = (L + bw * k + bw / 2) / W * 100;
+      tip.style.left = `clamp(0px, calc(${pct}% - 70px), calc(100% - 150px))`;
+    });
+    hit.addEventListener('mouseleave', () => { hit.classList.remove('on'); tip.style.display = 'none'; });
+    svg.append(hit);
+  });
+  box.append(svg, tip);
+  if (series.length > 1) box.prepend(h('div', { cls: 'bc-legend' }, series.map(s => h('span', {}, h('i', { style: `background:${s.color}` }), s.label))));
+  return box;
+}
+
 async function adminScreen() {
   const r = await api('/admin/overview');
-  const tabs = [['dash', '대시보드', '서비스 현황을 한눈에'], ['idols', '아티스트', '등록 · 활동 감시 · 수동 정지'], ['agencies', '소속사', '소속사 단위 관리'], ['users', '회원', '가입한 팬 목록'], ['audit', '제재 로그', '정지 · 환불 · 정책 변경 기록'], ['policy', '정책 · 테스트', '잠수 방지 기준과 테스트 도구']];
+  const tabs = [['dash', '대시보드', '실제 데이터로 보는 서비스 현황', 'dash'], ['idols', '아티스트', '활동 감시 · 성과 · 등록 · 정지', 'idols'], ['agencies', '소속사', '소속사 단위 구독 · 매출 · 정지', 'agencies'],
+    ['users', '회원', '가입 · 결제 · 활동 · 욕설 이력', 'users'], ['billing', '구독 · 결제', '구독 내역과 환불 내역', 'billing'], ['messages', '메시지 모니터링', '최근 메시지와 욕설 기록', 'msg'],
+    ['audit', '제재 로그', '정지 · 환불 · 정책 변경 기록', 'audit'], ['policy', '정책 · 테스트', '잠수 방지 기준과 테스트 도구', 'policy']];
   const t = S.adminTab;
   const reload = () => go('admin');
   const main = h('div', { cls: 'ad-main' });
-  const pill = (s) => h('span', { cls: 'ad-pill ' + (s === 'banned' ? 'red' : 'green') }, s === 'banned' ? '정지' : '정상');
+  const pill = (txt, cls) => h('span', { cls: 'ad-pill ' + (cls || '') }, txt);
   const riskOf = i => {
     if (i.status !== 'active') return { label: '정지', cls: 'red' };
     const a = i.activity, rem = a.deadline - r.now;
     if (a.chars_7d >= a.min_chars) return { label: '안전', cls: 'green' };
-    if (rem < 2 * 86400) return { label: `D-${left(rem)}`, cls: 'red' };
-    return { label: a.in_grace ? `유예 ${left(rem)}` : `D-${left(rem)}`, cls: 'amber' };
+    if (rem < 2 * 86400) return { label: `위험 · ${left(rem)}`, cls: 'red' };
+    return { label: a.in_grace ? `유예 · ${left(rem)}` : `주의 · ${left(rem)}`, cls: 'amber' };
   };
   const meter = i => h('div', { cls: 'ad-meter' }, h('i', { style: `width:${actPct(i)}%;background:${actColor(i, r.now)}` }));
-  const idolCell = i => h('div', { cls: 'ad-who' }, avatar(i, 34), h('div', {}, h('b', {}, i.name), h('span', {}, i.agency?.name || '개인 활동')));
+  const idolCell = i => h('div', { cls: 'ad-who' }, avatar(i, 32), h('div', {}, h('b', {}, i.name), h('span', {}, i.agency?.name || '개인 활동')));
+  const ago = ts => ts ? (r.now - ts < 60 ? '방금' : r.now - ts < 3600 ? `${Math.floor((r.now - ts) / 60)}분 전` : r.now - ts < 86400 ? `${Math.floor((r.now - ts) / 3600)}시간 전` : `${Math.floor((r.now - ts) / 86400)}일 전`) : '-';
+  const delta = (cur, prev) => {
+    if (!prev && !cur) return h('em', {}, '지난주와 같음');
+    if (!prev) return h('em', { cls: 'up' }, '▲ 지난주 0 → 신규');
+    const p = Math.round((cur - prev) / prev * 100);
+    return h('em', { cls: p > 0 ? 'up' : p < 0 ? 'down' : '' }, `${p > 0 ? '▲' : p < 0 ? '▼' : ''} 지난주 대비 ${Math.abs(p)}%`);
+  };
   const banIdol = async i => {
     const reason = await ask(`'${i.name}' 수동 정지`, '정지 사유 (구독자 전원 환불)');
     if (reason === null) return;
     try { await api(`/admin/idols/${i.id}/ban`, { reason }); toast('정지 및 환불 완료'); reload(); } catch (e) { toast(e.message); }
   };
-  const timeline = list => list.length ? h('div', { cls: 'ad-tl' }, list.map(l => h('div', { cls: 'ad-tl-i' + (/정지/.test(l.text) ? ' red' : /정책|등록/.test(l.text) ? ' blue' : '') },
+  const card = (title, sub, ...body) => h('div', { cls: 'ad-card' }, h('div', { cls: 'ad-card-h' }, h('div', {}, h('h3', {}, title), sub && h('div', { cls: 'ad-sub' }, sub))), ...body);
+  const miniKpis = items => h('div', { cls: 'ad-mini-kpis' }, items.map(([k, v]) => h('div', {}, h('span', {}, k), h('b', {}, v))));
+  const statusLabel = { active: ['이용 중', 'green'], refunded: ['환불', 'red'], cancelled: ['해지', ''], expired: ['만료', ''] };
+  const timeline = list => list.length ? h('div', { cls: 'ad-tl' }, list.map(l => h('div', { cls: 'ad-tl-i' + (/정지|제한/.test(l.text) ? ' red' : /정책|등록|해제/.test(l.text) ? ' blue' : '') },
     h('div', { cls: 'ad-tl-t' }, fullDate(l.created_at)), h('div', {}, l.text)))) : h('div', { cls: 'ad-empty' }, '아직 기록이 없습니다.');
+  const C1 = '#257de0', C2 = '#f47230';   // 범주형 1·2번 (파랑·주황)
+  const man = v => v >= 10000 ? `${Math.round(v / 1000) / 10}만` : v.toLocaleString();
+  const s = r.stats, tr = r.trend;
 
   if (t === 'dash') {
-    const s = r.stats;
+    const kpi = (icon, color, label, value, foot) => h('div', { cls: 'ad-kpi' }, h('div', { cls: 'ad-kpi-ic', style: `background:${color}1a;color:${color}` }, aIcon(icon, 20)),
+      h('div', {}, h('span', {}, label), h('b', {}, value), foot));
     const active = r.idols.filter(i => i.status === 'active');
     const risk = [...active].sort((a, b) => (a.activity.chars_7d >= a.activity.min_chars) - (b.activity.chars_7d >= b.activity.min_chars) || a.activity.deadline - b.activity.deadline);
-    const maxSub = Math.max(1, ...r.idols.map(i => i.subscribers));
-    const kpi = (icon, color, label, value, foot) => h('div', { cls: 'ad-kpi' }, h('div', { cls: 'ad-kpi-ic', style: `background:${color}1a;color:${color}` }, aIcon(icon, 20)),
-      h('div', {}, h('span', {}, label), h('b', {}, value), foot && h('em', {}, foot)));
+    const sum = k => r.daily.reduce((x, d) => x + d[k], 0);
     main.append(
       h('div', { cls: 'ad-kpis' },
-        kpi('users', '#5b5bf0', '팬 회원', s.fans.toLocaleString() + '명', `활성 구독 ${s.active_subs}건`),
-        kpi('money', '#16a34a', '이용 중 구독료', won(s.revenue), '현재 활성 구독 합계'),
-        kpi('refund', '#ff3b30', '누적 환불', won(s.refunded), '잠수 정지로 돌려준 금액'),
-        kpi('idols', '#ff9f0a', '아티스트', `${s.idols_active}명 활동`, `정지 ${s.idols_banned}명`),
-        kpi('msg', '#0ea5e9', '오늘 메시지', s.messages_today.toLocaleString() + '개', '최근 24시간')),
+        kpi('money', '#16a34a', '최근 7일 매출', won(tr.sales_7d), delta(tr.sales_7d, tr.sales_prev_7d)),
+        kpi('users', '#5b5bf0', '팬 회원', `${s.fans.toLocaleString()}명`, delta(tr.signups_7d, tr.signups_prev_7d)),
+        kpi('msg', '#0ea5e9', '최근 7일 메시지', `${tr.msgs_7d.toLocaleString()}개`, delta(tr.msgs_7d, tr.msgs_prev_7d)),
+        kpi('idols', '#ff9f0a', '활동 아티스트', `${s.idols_active}명`, h('em', {}, `정지 ${s.idols_banned}명 · 위험 ${s.at_risk}명`)),
+        kpi('refund', '#ef4444', '누적 환불', won(s.refunded), h('em', {}, `${s.refund_count}건 · 총 매출의 ${s.sales_total ? Math.round(s.refunded / s.sales_total * 100) : 0}%`)),
+        kpi('ban', '#64748b', '채팅 제한 중', `${s.muted_now}명`, h('em', {}, `최근 7일 욕설 ${s.profanity_7d}회`))),
+      h('div', { cls: 'ad-cols3' },
+        card('일별 메시지', `최근 14일 · 합계 ${(sum('idol_msgs') + sum('fan_msgs')).toLocaleString()}개`,
+          barChart({ data: r.daily, series: [{ key: 'idol_msgs', label: '아티스트 메시지', color: C1 }, { key: 'fan_msgs', label: '팬 답장', color: C2 }] })),
+        card('일별 신규 구독 매출', `최근 14일 · 합계 ${won(sum('sales'))} · ${sum('new_subs')}건`,
+          barChart({ data: r.daily, series: [{ key: 'sales', label: '매출(원)', color: C1 }], fmt: man })),
+        card('일별 환불', `최근 14일 · 합계 ${won(sum('refund_amount'))} · ${sum('refunds')}건`,
+          barChart({ data: r.daily, series: [{ key: 'refund_amount', label: '환불액(원)', color: C2 }], fmt: man }))),
       h('div', { cls: 'ad-cols' },
-        h('div', { cls: 'ad-card' }, h('div', { cls: 'ad-card-h' }, h('h3', {}, '잠수 감시'), h('span', { cls: 'ad-count' }, `${active.length}명`)),
+        card('잠수 감시', `기준: 최근 ${r.policy.window_days}일 ${r.policy.min_chars}자 · 정지 임박 순`,
           risk.length ? risk.map(i => { const k = riskOf(i); return h('div', { cls: 'ad-risk' }, idolCell(i),
-            h('div', { cls: 'ad-risk-m' }, meter(i), h('span', {}, `${i.activity.chars_7d}/${i.activity.min_chars}자`)), h('span', { cls: 'ad-pill ' + k.cls }, k.label)); })
+            h('div', { cls: 'ad-risk-m' }, meter(i), h('span', {}, `${i.activity.chars_7d}/${i.activity.min_chars}자`)), pill(k.label, k.cls)); })
             : h('div', { cls: 'ad-empty' }, '활동 중인 아티스트가 없습니다.')),
-        h('div', { cls: 'ad-card' }, h('div', { cls: 'ad-card-h' }, h('h3', {}, '최근 제재')), timeline(r.audit.slice(0, 7)))),
-      h('div', { cls: 'ad-card' }, h('div', { cls: 'ad-card-h' }, h('h3', {}, '아티스트별 구독자')),
-        r.idols.map(i => h('div', { cls: 'ad-hbar' }, h('span', {}, i.name), h('div', {}, h('i', { style: `width:${i.subscribers / maxSub * 100}%;background:${i.status === 'banned' ? '#d4d4d8' : i.color}` })), h('b', {}, i.subscribers)))));
+        card('최근 제재', null, timeline(r.audit.slice(0, 8)))),
+      card('아티스트 성과', '실시간 집계 · 열 제목을 누르면 정렬',
+        dataTable({ csv: '아티스트_성과', search: false, initialSort: [2, -1], rows: r.idols, cols: [
+          { label: '아티스트', value: i => i.name, render: idolCell },
+          { label: '상태', value: i => riskOf(i).label, render: i => pill(riskOf(i).label, riskOf(i).cls) },
+          { label: '구독자', key: 'subscribers', num: true },
+          { label: '이용 중 매출', value: i => i.stats.revenue_active, num: true, render: i => won(i.stats.revenue_active) },
+          { label: '누적 매출', value: i => i.stats.revenue_total, num: true, render: i => won(i.stats.revenue_total) },
+          { label: '환불', value: i => i.stats.refunded, num: true, render: i => i.stats.refunded ? won(i.stats.refunded) : '-' },
+          { label: '7일 글자', value: i => i.activity?.chars_7d ?? -1, num: true, render: i => i.activity ? `${i.activity.chars_7d}자` : '-' },
+          { label: '7일 메시지', value: i => i.stats.idol_msgs_7d, num: true },
+          { label: '7일 팬 답장', value: i => i.stats.fan_msgs_7d, num: true },
+          { label: '답장한 팬', value: i => i.stats.active_fans_7d, num: true, render: i => `${i.stats.active_fans_7d}명` },
+          { label: '마지막 글', value: i => i.stats.last_idol_msg, render: i => ago(i.stats.last_idol_msg), csv: i => i.stats.last_idol_msg ? fullDate(i.stats.last_idol_msg) : '' },
+        ] })));
   }
 
   if (t === 'idols') {
@@ -935,67 +1058,132 @@ async function adminScreen() {
         try { await api('/admin/idols', Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value]))); toast('등록되었습니다'); reload(); } catch (e) { toast(e.message); }
       } }, '등록하기')));
     S.adminAction = h('button', { cls: 'ad-btn primary', onclick: () => { form.style.display = form.style.display === 'none' ? 'block' : 'none'; } }, aIcon('plus', 16), '아티스트 등록');
-    main.append(form, h('div', { cls: 'ad-card flush' }, h('table', { cls: 'ad-table' },
-      h('tr', {}, ['아티스트', '로그인 ID', '구독자', '월 구독료', '최근 7일 활동', '상태', ''].map(x => h('th', {}, x))),
-      r.idols.map(i => h('tr', {}, h('td', {}, idolCell(i)), h('td', { cls: 'mono' }, i.login_id || '-'), h('td', {}, i.subscribers), h('td', {}, won(i.price)),
-        h('td', {}, i.status === 'active' ? h('div', { cls: 'ad-risk-m', style: 'width:200px' }, meter(i), h('span', {}, `${i.activity.chars_7d}/${i.activity.min_chars}자`)) : h('span', { cls: 'ad-muted' }, i.ban_reason)),
-        h('td', {}, h('span', { cls: 'ad-pill ' + riskOf(i).cls }, riskOf(i).label)),
-        h('td', { style: 'text-align:right;white-space:nowrap' }, h('button', { cls: 'ad-btn ghost', onclick: () => pickPhoto(async url => {
-            try { await api(`/admin/idols/${i.id}/avatar`, { avatar: url }); toast(`${i.name} 프로필 사진을 바꿨어요`); reload(); } catch (e) { toast(e.message); }
-          }) }, '사진 변경'), i.status === 'active' && [
-          h('button', { cls: 'ad-btn ghost', onclick: () => switchTo(i.id) }, '이 계정으로 보기'),
-          h('button', { cls: 'ad-btn danger', onclick: () => banIdol(i) }, '정지')]))))));
+    const active = r.idols.filter(i => i.status === 'active');
+    main.append(
+      miniKpis([['전체', `${r.idols.length}명`], ['활동', `${active.length}명`], ['안전', `${active.filter(i => i.activity.chars_7d >= i.activity.min_chars).length}명`],
+        ['주의·위험', `${active.filter(i => i.activity.chars_7d < i.activity.min_chars).length}명`], ['정지', `${s.idols_banned}명`]]),
+      form,
+      card('아티스트 목록', '활동 게이지 = 최근 7일 작성 글자 수 / 기준 (자동 답장 제외)',
+        dataTable({ csv: '아티스트', rows: r.idols, cols: [
+          { label: '아티스트', value: i => i.name, render: idolCell },
+          { label: '로그인 ID', key: 'login_id', render: i => h('span', { cls: 'mono' }, i.login_id || '-') },
+          { label: '소속사', value: i => i.agency?.name || '개인' },
+          { label: '구독자', key: 'subscribers', num: true },
+          { label: '월 구독료', key: 'price', num: true, render: i => won(i.price) },
+          { label: '최근 7일 활동', value: i => i.activity?.chars_7d ?? -1, render: i => i.status === 'active' ? h('div', { cls: 'ad-risk-m', style: 'min-width:180px' }, meter(i), h('span', {}, `${i.activity.chars_7d}/${i.activity.min_chars}자`)) : h('span', { cls: 'ad-muted' }, i.ban_reason) },
+          { label: '정지 예정', value: i => i.activity && i.activity.chars_7d < i.activity.min_chars ? i.activity.deadline : null, render: i => i.activity && i.activity.chars_7d < i.activity.min_chars ? fullDate(i.activity.deadline) : '-', csv: i => i.activity && i.activity.chars_7d < i.activity.min_chars ? fullDate(i.activity.deadline) : '' },
+          { label: '상태', value: i => riskOf(i).label, render: i => pill(riskOf(i).label, riskOf(i).cls) },
+          { label: '', sortable: false, render: i => h('div', { style: 'text-align:right;white-space:nowrap' },
+            h('button', { cls: 'ad-btn ghost', onclick: () => pickPhoto(async url => { try { await api(`/admin/idols/${i.id}/avatar`, { avatar: url }); toast(`${i.name} 프로필 사진을 바꿨어요`); reload(); } catch (e) { toast(e.message); } }) }, '사진'),
+            i.status === 'active' && h('button', { cls: 'ad-btn ghost', onclick: () => switchTo(i.id) }, '보기'),
+            i.status === 'active' && h('button', { cls: 'ad-btn danger', onclick: () => banIdol(i) }, '정지')) },
+        ] })));
   }
 
   if (t === 'agencies') {
-    main.append(h('div', { cls: 'ad-grid' }, r.agencies.length ? r.agencies.map(a => {
-      const members = r.idols.filter(i => i.agency?.id === a.id);
-      return h('div', { cls: 'ad-card ad-agency' + (a.status === 'banned' ? ' banned' : '') },
-        h('div', { cls: 'ad-card-h' }, h('div', { style: 'display:flex;align-items:center;gap:10px' }, h('div', { cls: 'ad-kpi-ic', style: 'background:#f1f1f4;color:#555' }, aIcon('agencies', 20)), h('h3', {}, a.name)), pill(a.status)),
-        h('div', { cls: 'ad-members' }, members.map(i => h('div', { title: i.name }, avatar(i, 30))), h('span', {}, `아티스트 ${a.idols}명`)),
-        a.ban_reason && h('div', { cls: 'ad-muted', style: 'margin-top:10px' }, a.ban_reason),
-        a.status === 'active' && h('button', { cls: 'ad-btn danger', style: 'margin-top:14px', onclick: async () => {
+    main.append(card('소속사 현황', '소속 아티스트의 활성 구독 · 매출 · 환불 합계',
+      dataTable({ csv: '소속사', rows: r.agencies, empty: '등록된 소속사가 없습니다.', cols: [
+        { label: '소속사', key: 'name', render: a => h('div', { cls: 'ad-who' }, h('div', { cls: 'ad-kpi-ic', style: 'background:#f1f1f4;color:#555;width:32px;height:32px' }, aIcon('agencies', 17)), h('b', {}, a.name)) },
+        { label: '아티스트', value: a => r.idols.filter(i => i.agency?.id === a.id).map(i => i.name).join(', '), render: a => h('div', { cls: 'ad-members' }, r.idols.filter(i => i.agency?.id === a.id).map(i => h('div', { title: i.name }, avatar(i, 26))), h('span', {}, `${a.idols}명`)) },
+        { label: '활성 구독', key: 'subscribers', num: true },
+        { label: '이용 중 매출', key: 'revenue', num: true, render: a => won(a.revenue) },
+        { label: '환불', key: 'refunded', num: true, render: a => a.refunded ? won(a.refunded) : '-' },
+        { label: '상태', key: 'status', render: a => pill(a.status === 'banned' ? '정지' : '정상', a.status === 'banned' ? 'red' : 'green') },
+        { label: '정지 사유', key: 'ban_reason', render: a => h('span', { cls: 'ad-muted' }, a.ban_reason || '-') },
+        { label: '', sortable: false, render: a => a.status === 'active' && h('button', { cls: 'ad-btn danger', onclick: async () => {
           const reason = await ask(`'${a.name}' 소속사 전체 정지`, '사유 (소속 아티스트 전원 정지 + 환불)');
           if (reason === null) return;
           try { await api(`/admin/agencies/${a.id}/ban`, { reason }); toast('소속사 정지 완료'); reload(); } catch (e) { toast(e.message); }
-        } }, '소속사 전체 정지'));
-    }) : h('div', { cls: 'ad-empty' }, '등록된 소속사가 없습니다.')));
+        } }, '전체 정지') },
+      ] })));
   }
 
   if (t === 'users') {
     const prov = { kakao: ['카카오', '#FEE500', '#3c1e1e'], naver: ['네이버', '#03C75A', '#fff'], google: ['구글', '#fff', '#444'], local: ['아이디', '#f1f1f4', '#555'] };
-    main.append(h('div', { cls: 'ad-card flush' }, r.users.length ? h('table', { cls: 'ad-table' },
-      h('tr', {}, ['회원', '아이디', '가입 방식', '활성 구독', '욕설', '채팅 상태', '가입일'].map(x => h('th', {}, x))),
-      r.users.map(u => { const p = prov[u.provider] || [u.provider, '#eee', '#555']; return h('tr', {},
-        h('td', {}, h('div', { cls: 'ad-who' }, avatar({ name: u.display_name || u.username, color: '#9fb3c8' }, 34), h('div', {}, h('b', {}, u.display_name || u.username), h('span', {}, `#${u.id}`)))),
-        h('td', { cls: 'mono' }, u.username), h('td', {}, h('span', { cls: 'ad-pill', style: `background:${p[1]};color:${p[2]};${u.provider === 'google' ? 'border:1px solid #e3e3e6' : ''}` }, p[0])),
-        h('td', {}, u.subs), h('td', {}, u.profanity ? h('span', { cls: 'ad-pill ' + (u.profanity >= 3 ? 'red' : 'amber') }, `${u.profanity}회`) : h('span', { cls: 'ad-muted' }, '0')),
-        h('td', {}, u.muted_until && u.muted_until > r.now ? [h('span', { cls: 'ad-pill red' }, `${clock(u.muted_until)}까지 제한`),
-          h('button', { cls: 'ad-btn ghost', onclick: async () => { await api(`/admin/users/${u.id}/unmute`, {}); toast('채팅 제한을 해제했어요'); reload(); } }, '해제')] : h('span', { cls: 'ad-pill green' }, '정상')),
-        h('td', { cls: 'ad-muted' }, fullDate(u.created_at))); })) : h('div', { cls: 'ad-empty' }, '아직 가입한 회원이 없습니다.')));
+    main.append(
+      miniKpis([['전체 회원', `${r.users.length}명`], ['구독 중', `${r.users.filter(u => u.subs).length}명`], ['결제 총액', won(r.users.reduce((x, u) => x + u.spent, 0))],
+        ['환불 받은 회원', `${r.users.filter(u => u.refunded).length}명`], ['채팅 제한', `${s.muted_now}명`]]),
+      card('회원 목록', null, dataTable({ csv: '회원', rows: r.users, empty: '아직 가입한 회원이 없습니다.', cols: [
+        { label: '회원', value: u => u.display_name || u.username, render: u => h('div', { cls: 'ad-who' }, avatar({ name: u.display_name || u.username, color: '#9fb3c8' }, 32), h('div', {}, h('b', {}, u.display_name || u.username), h('span', {}, `#${u.id} · ${u.username}`))) },
+        { label: '가입 방식', value: u => (prov[u.provider] || [u.provider])[0], render: u => { const p = prov[u.provider] || [u.provider, '#eee', '#555']; return h('span', { cls: 'ad-pill', style: `background:${p[1]};color:${p[2]};${u.provider === 'google' ? 'border:1px solid #e3e3e6' : ''}` }, p[0]); } },
+        { label: '구독 중', key: 'subs', num: true },
+        { label: '누적 구독', key: 'subs_total', num: true },
+        { label: '결제 총액', key: 'spent', num: true, render: u => won(u.spent) },
+        { label: '환불 받음', key: 'refunded', num: true, render: u => u.refunded ? won(u.refunded) : '-' },
+        { label: '답장 수', key: 'msgs', num: true },
+        { label: '최근 활동', key: 'last_active', render: u => ago(u.last_active), csv: u => u.last_active ? fullDate(u.last_active) : '' },
+        { label: '욕설', key: 'profanity', num: true, render: u => u.profanity ? pill(`${u.profanity}회`, u.profanity >= 3 ? 'red' : 'amber') : h('span', { cls: 'ad-muted' }, '0') },
+        { label: '채팅 상태', value: u => (u.muted_until && u.muted_until > r.now) ? u.muted_until : 0, render: u => u.muted_until && u.muted_until > r.now
+          ? h('span', {}, pill(`${clock(u.muted_until)}까지 제한`, 'red'), h('button', { cls: 'ad-btn ghost', onclick: async () => { await api(`/admin/users/${u.id}/unmute`, {}); toast('채팅 제한을 해제했어요'); reload(); } }, '해제'))
+          : pill('정상', 'green'), csv: u => u.muted_until && u.muted_until > r.now ? `제한(${fullDate(u.muted_until)}까지)` : '정상' },
+        { label: '가입일', key: 'created_at', render: u => h('span', { cls: 'ad-muted' }, fullDate(u.created_at)), csv: u => fullDate(u.created_at) },
+      ] })));
   }
 
-  if (t === 'audit') main.append(h('div', { cls: 'ad-card' }, timeline(r.audit)));
+  if (t === 'billing') {
+    const subs = r.subscriptions;
+    const cnt = st => subs.filter(x => x.status === st).length;
+    main.append(
+      miniKpis([['누적 매출', won(s.sales_total)], ['이용 중', `${cnt('active')}건 · ${won(s.revenue)}`], ['환불', `${s.refund_count}건 · ${won(s.refunded)}`],
+        ['해지', `${cnt('cancelled')}건`], ['만료', `${cnt('expired')}건`]]),
+      card('구독 내역', '최근 300건', dataTable({ csv: '구독내역', rows: subs, empty: '구독 내역이 없습니다.', cols: [
+        { label: '번호', key: 'id', num: true, render: x => h('span', { cls: 'mono' }, `#${x.id}`) },
+        { label: '팬', key: 'fan' }, { label: '아티스트', key: 'idol' },
+        { label: '금액', key: 'amount', num: true, render: x => won(x.amount) },
+        { label: '상태', key: 'status', render: x => pill(...(statusLabel[x.status] || [x.status])), csv: x => (statusLabel[x.status] || [x.status])[0] },
+        { label: '시작', key: 'started_at', render: x => fullDate(x.started_at), csv: x => fullDate(x.started_at) },
+        { label: '만료 예정', key: 'expires_at', render: x => fullDate(x.expires_at), csv: x => fullDate(x.expires_at) },
+        { label: '종료', key: 'ended_at', render: x => x.ended_at ? fullDate(x.ended_at) : '-', csv: x => x.ended_at ? fullDate(x.ended_at) : '' },
+      ] })),
+      card('환불 내역', '잠수 정지 · 수동 정지로 발생한 전액 환불', dataTable({ csv: '환불내역', rows: r.refunds, empty: '환불 내역이 없습니다.', cols: [
+        { label: '일시', key: 'created_at', render: x => fullDate(x.created_at), csv: x => fullDate(x.created_at) },
+        { label: '팬', key: 'fan' }, { label: '아티스트', key: 'idol' },
+        { label: '환불액', key: 'amount', num: true, render: x => won(x.amount) },
+        { label: '사유', key: 'reason', render: x => h('span', { cls: 'ad-muted' }, x.reason) },
+      ] })));
+  }
+
+  if (t === 'messages') {
+    const senderLabel = { idol: ['아티스트', 'blue'], fan: ['팬', ''], system: ['시스템', 'red'] };
+    main.append(
+      miniKpis([['오늘 메시지', `${s.messages_today}개`], ['최근 7일', `${tr.msgs_7d}개`], ['7일 욕설', `${s.profanity_7d}회`], ['채팅 제한', `${s.muted_now}명`]]),
+      card('최근 메시지', '최근 200개 · 욕설은 저장할 때 이미 *** 처리됨', dataTable({ csv: '메시지', rows: r.recent_messages, cols: [
+        { label: '일시', key: 'created_at', render: x => h('span', { cls: 'ad-muted' }, fullDate(x.created_at)), csv: x => fullDate(x.created_at) },
+        { label: '채팅방', key: 'idol' },
+        { label: '보낸 사람', value: x => x.who || '-', render: x => h('span', {}, pill(...(senderLabel[x.sender] || [x.sender])), ' ', x.sender === 'system' ? '' : (x.who || '-')) },
+        { label: '내용', value: x => x.kind === 'emoticon' ? '(이모티콘)' : x.content, render: x => h('span', { cls: 'ad-msg' + (x.deleted ? ' del' : '') },
+          x.kind === 'emoticon' ? '(이모티콘)' : x.content || '', x.deleted ? ' (삭제됨)' : '', x.edited_at ? ' (수정됨)' : '', /\*\*/.test(x.content || '') ? h('span', { cls: 'ad-pill red', style: 'margin-left:6px' }, '욕설') : null) },
+        { label: '인정 글자', key: 'char_count', num: true, render: x => x.sender === 'idol' ? `${x.char_count}자` : '-' },
+      ] })),
+      card('욕설 기록', '24시간 안에 3회 → 5시간 채팅 제한', dataTable({ csv: '욕설기록', rows: r.profanity, empty: '욕설 기록이 없습니다.', cols: [
+        { label: '일시', key: 'created_at', render: x => fullDate(x.created_at), csv: x => fullDate(x.created_at) },
+        { label: '회원', key: 'fan' }, { label: '채팅방', key: 'idol', render: x => x.idol || '-' },
+      ] })));
+  }
+
+  if (t === 'audit') main.append(card('제재 로그', `최근 ${r.audit.length}건`, dataTable({ csv: '제재로그', rows: r.audit, cols: [
+    { label: '일시', key: 'created_at', render: l => fullDate(l.created_at), csv: l => fullDate(l.created_at) },
+    { label: '구분', value: l => (l.text.match(/^\[(.+?)\]/) || [])[1] || '-', render: l => { const k = (l.text.match(/^\[(.+?)\]/) || [])[1] || '-'; return pill(k, /정지|제한/.test(k) ? 'red' : /정책|등록|해제/.test(k) ? 'blue' : ''); } },
+    { label: '내용', value: l => l.text.replace(/^\[.+?\]\s*/, '') },
+  ] })));
 
   if (t === 'policy') {
     const p = r.policy;
     const f = { window_days: h('input', { cls: 'inp', type: 'number', value: p.window_days }), min_chars: h('input', { cls: 'inp', type: 'number', value: p.min_chars }), sub_days: h('input', { cls: 'inp', type: 'number', value: p.sub_days }) };
     const step = (n, title, desc, color) => h('div', { cls: 'ad-step' }, h('div', { cls: 'ad-step-n', style: `background:${color}` }, n), h('b', {}, title), h('span', {}, desc));
     main.append(
-      h('div', { cls: 'ad-card' }, h('div', { cls: 'ad-card-h' }, h('h3', {}, '제재 흐름')),
-        h('div', { cls: 'ad-steps' },
-          step('1', '활동 감시', `최근 ${p.window_days}일 작성 글자 수를 매 30초 검사`, '#5b5bf0'),
-          step('2', '기준 미달', `${p.min_chars}자(공백·이모티콘 제외) 미만이면`, '#ff9f0a'),
-          step('3', '영구 정지 + 환불', '아티스트 정지, 활성 구독자 전원 전액 환불', '#ff3b30'),
-          step('4', '소속사 연대 정지', '소속사가 있으면 소속 아티스트 전원 정지', '#16171b'))),
+      card('제재 흐름', null, h('div', { cls: 'ad-steps' },
+        step('1', '활동 감시', `최근 ${p.window_days}일 작성 글자 수를 30초마다 검사`, '#5b5bf0'),
+        step('2', '기준 미달', `${p.min_chars}자(공백·이모티콘·자동 답장 제외) 미만이면`, '#ff9f0a'),
+        step('3', '영구 정지 + 환불', '아티스트 정지, 활성 구독자 전원 전액 환불', '#ff3b30'),
+        step('4', '소속사 연대 정지', '소속사가 있으면 소속 아티스트 전원 정지', '#16171b'))),
       h('div', { cls: 'ad-cols' },
-        h('div', { cls: 'ad-card' }, h('div', { cls: 'ad-card-h' }, h('h3', {}, '정책 설정')),
+        card('정책 설정', null,
           h('label', { cls: 'lbl' }, '감시 기간 (일)'), f.window_days, h('label', { cls: 'lbl' }, '최소 글자 수'), f.min_chars, h('label', { cls: 'lbl' }, '구독 1회 기간 (일)'), f.sub_days,
           h('button', { cls: 'ad-btn primary', style: 'margin-top:16px', onclick: async () => {
             try { await api('/admin/policy', Object.fromEntries(Object.entries(f).map(([k, el]) => [k, +el.value]))); S.policy = null; toast('정책이 저장되었습니다'); reload(); } catch (e) { toast(e.message); }
           } }, '저장')),
-        r.dev_mode ? h('div', { cls: 'ad-card' }, h('div', { cls: 'ad-card-h' }, h('h3', {}, '테스트 도구'), h('span', { cls: 'ad-pill amber' }, 'DEV')),
-          h('div', { cls: 'ad-muted', style: 'margin-bottom:12px' }, `서버 시간 ${dayLabel(r.now)} ${clock(r.now)} · 실제보다 +${r.offset_days.toFixed(1)}일`),
+        r.dev_mode ? card('테스트 도구', `서버 시간 ${dayLabel(r.now)} ${clock(r.now)} · 실제보다 +${r.offset_days.toFixed(1)}일`,
           h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [1, 3, 7].map(d => h('button', { cls: 'ad-btn ghost', onclick: async () => {
             const x = await api('/admin/advance', { days: d }); toast(x.punished.length ? `자동 정지: ${x.punished.join(', ')}` : `${d}일 경과 · 정지 없음`); reload();
           } }, aIcon('clock', 15), `+${d}일`))),
@@ -1010,7 +1198,8 @@ async function adminScreen() {
   return h('div', { cls: 'ad' },
     h('aside', { cls: 'ad-side' },
       h('div', { cls: 'ad-brand' }, h('div', { cls: 'ad-mark' }, 'P'), h('div', {}, h('b', {}, 'Pulse'), h('span', {}, 'Admin Console'))),
-      h('nav', {}, tabs.map(([k, v]) => h('button', { cls: t === k ? 'on' : '', onclick: () => { S.adminTab = k; reload(); } }, aIcon(k), v))),
+      h('nav', {}, tabs.map(([k, v, , ic]) => h('button', { cls: t === k ? 'on' : '', onclick: () => { S.adminTab = k; reload(); } }, aIcon(ic), v,
+        k === 'idols' && s.at_risk ? h('span', { cls: 'ad-badge' }, s.at_risk) : null, k === 'users' && s.muted_now ? h('span', { cls: 'ad-badge' }, s.muted_now) : null))),
       h('div', { cls: 'ad-switch' }, h('div', { cls: 'ad-switch-t' }, '빠른 계정 전환'),
         h('button', { onclick: () => switchTo('fan') }, aIcon('users', 16), '팬 화면'),
         h('button', { onclick: switchSheet }, aIcon('swap', 16), '아티스트로')),
@@ -1019,7 +1208,9 @@ async function adminScreen() {
         h('button', { title: '로그아웃', onclick: e => { e.stopPropagation(); logout(); } }, aIcon('out', 18)))),
     h('div', { cls: 'ad-body' },
       h('header', { cls: 'ad-head' }, h('div', {}, h('h2', {}, cur[1]), h('p', {}, cur[2])),
-        h('div', { cls: 'ad-head-r' }, h('span', { cls: 'ad-time' }, aIcon('clock', 15), `${fullDate(r.now)}${r.offset_days ? ` (+${r.offset_days.toFixed(1)}일)` : ''}`), action)),
+        h('div', { cls: 'ad-head-r' },
+          h('button', { cls: 'ad-btn ghost', onclick: reload }, aIcon('refund', 15), '새로고침'),
+          h('span', { cls: 'ad-time' }, aIcon('clock', 15), `${fullDate(r.now)}${r.offset_days ? ` (+${r.offset_days.toFixed(1)}일)` : ''}`), action)),
       main));
 }
 
@@ -1067,6 +1258,7 @@ async function render() {
   const p = new URLSearchParams(location.hash.slice(1));
   if (p.get('token')) setToken(p.get('token'));
   if (p.get('view')) { S.view = p.get('view'); S.id = +p.get('id') || null; }
+  if (p.get('tab')) S.adminTab = p.get('tab');
   if (p.get('error')) setTimeout(() => toast(p.get('error')), 300);
   if (p.has('demo')) S.demo = true;
   if (location.hash) history.replaceState(null, '', '/');
