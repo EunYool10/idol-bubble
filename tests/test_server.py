@@ -196,6 +196,15 @@ class PulseTest(unittest.TestCase):
         texts = [m["content"] for m in ok(f"/idols/{iid}/messages", token=f)["messages"] if m["sender"] == "fan"]
         self.assertEqual(texts, ["** ***", "보지마"])
 
+    def test_mask_korean_typed_in_english(self):
+        cases = {"TLQKFFJA": "********", "qudtls TmfprltoRo dho tksi": "****** ********** *** ****",
+                 "안녕 tlqkf": "안녕 *****", "I love you so much": "I love you so much", "dkssud": "dkssud",
+                 "시바견 귀여워": "시바견 귀여워", "보지마": "보지마"}
+        for raw, want in cases.items():
+            self.assertEqual(server.mask_bad(raw), want, raw)
+        self.assertTrue(server.has_bad("tlqkf"))
+        self.assertFalse(server.has_bad("hello"))
+
     def test_profanity_strikes_and_mute(self):
         f = self.fan("fan_strike")
         iid = self.ids["유나"]
