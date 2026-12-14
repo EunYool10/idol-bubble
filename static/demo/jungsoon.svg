@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-40 -10 400 400">
+  <rect x="-40" y="-10" width="400" height="400" fill="#fff4f7"/>
+  <defs>
+    <g id="pig">
+      <path d="M62 98 L44 44 Q40 30 55 32 L112 58 Z"/>
+      <path d="M258 98 L282 48 Q288 34 274 34 L208 56 Z"/>
+      <ellipse cx="160" cy="128" rx="112" ry="90"/>
+      <path d="M84 190 L78 322 Q76 366 112 366 L138 366 Q150 366 152 354 L156 336 Q160 330 166 336 L170 354 Q172 366 186 366 L212 366 Q246 366 244 322 L238 190 Z"/>
+      <rect x="214" y="118" width="52" height="96" rx="26" transform="rotate(18 240 166)"/>
+      <rect x="54" y="178" width="54" height="102" rx="27" transform="rotate(-12 81 229)"/>
+    </g>
+  </defs>
+  <path d="M82 300 C56 302 44 288 56 280 C66 274 70 292 52 298 C34 304 22 296 14 302" fill="none" stroke="#1d1d1f" stroke-width="5" stroke-linecap="round"/>
+  <use href="#pig" fill="#1d1d1f" stroke="#1d1d1f" stroke-width="14" stroke-linejoin="round"/>
+  <use href="#pig" fill="#f9c6d3" stroke="#f9c6d3" stroke-width="1"/>
+  <ellipse cx="96" cy="154" rx="20" ry="13" fill="#f6a3b8" opacity=".75"/>
+  <ellipse cx="226" cy="150" rx="20" ry="13" fill="#f6a3b8" opacity=".75"/>
+  <circle cx="104" cy="124" r="7" fill="#1d1d1f"/>
+  <circle cx="214" cy="120" r="7" fill="#1d1d1f"/>
+  <ellipse cx="160" cy="146" rx="34" ry="25" fill="#f08aa5" stroke="#1d1d1f" stroke-width="6"/>
+  <ellipse cx="148" cy="146" rx="6" ry="9" fill="#1d1d1f"/>
+  <ellipse cx="172" cy="146" rx="6" ry="9" fill="#1d1d1f"/>
+  <path d="M150 182 Q160 192 172 182" fill="none" stroke="#1d1d1f" stroke-width="5" stroke-linecap="round"/>
+  <path d="M100 214 Q160 236 224 210" fill="none" stroke="#1d1d1f" stroke-width="6" stroke-linecap="round"/>
+</svg>

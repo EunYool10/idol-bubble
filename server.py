@@ -161,6 +161,32 @@ def now():
     return time.time() + float(setting("time_offset", 0))
 
 
+# ───────────── 비속어 · 성적 표현 마스킹 ─────────────
+_SEP = r"[\s0-9_.,!?~*^'\"`-]*"   # 글자 사이 끼워 넣는 우회 문자 (공백·숫자·기호)
+BAD_WORDS = [
+    # 욕설
+    "씨발", "시발", "씨빨", "씨바", "씨팔", "시팔", "쓰발", "ㅅㅂ", "ㅆㅂ", "ㅅㅂㄹㅁ", "ㅂㅅ", "ㅄ", "ㅈㄴ", "ㅈㄹ",
+    "병신", "븅신", "빙신", "개새끼", "개새기", "개색기", "개색히", "개세끼", "새끼야", "좆", "좃같", "존나", "존니",
+    "지랄", "염병", "엠창", "썅", "쌍년", "개년", "미친년", "미친놈", "미친새끼", "느금마", "니애미", "니미럴", "애미뒤",
+    "엿같", "개같은", "개소리", "ㅈ같", "좆같", "ㅈㄹ하", "ㅁㅊ", "ㄲㅈ", "fuck", "shit", "bitch", "asshole", "motherfucker", "dick",
+    # 성적 표현
+    "섹스", "쎅스", "섹스해", "야동", "야사", "성기", "강간", "자위", "딸딸이", "꼴려", "꼴린", "따먹", "떡치", "애무",
+    "오르가즘", "porn", "sex", "pussy", "nude",
+]
+# '보지마', '자지 않아' 같은 일상 표현은 제외
+_SPECIAL = [r"보" + _SEP + r"지(?!\s*(마|말|않|도|못|만|는|를|요|그|면|\?))",
+            r"자" + _SEP + r"지(?!\s*(마|말|않|도|못|만|는|를|요|그|면|\?))"]
+BAD_RE = re.compile("|".join([_SEP.join(re.escape(c) for c in w) for w in sorted(BAD_WORDS, key=len, reverse=True)]
+                             + _SPECIAL), re.IGNORECASE)
+
+
+def mask_bad(text):
+    """욕설·성적 표현을 같은 길이의 *로 가림"""
+    if not text:
+        return text
+    return BAD_RE.sub(lambda m: "*" * len(re.sub(r"\s", "", m.group(0))), text)
+
+
 def count_chars(text):
     return len(re.sub(r"\s", "", text))
 
@@ -217,6 +243,7 @@ def seed():
     if not db.execute("SELECT 1 FROM users WHERE username=?", (ADMIN_EMAIL,)).fetchone():
         make_user(ADMIN_EMAIL, "admin1234", role="admin", display="관리자", t=t)
     if db.execute("SELECT COUNT(*) c FROM idols").fetchone()["c"]:
+        seed_demo(t)
         db.commit()
         return
     for n in ("스타라이트 엔터", "블루문 레이블"):
@@ -256,6 +283,39 @@ DEMO_BANNED_MSGS = [
 ]
 
 
+# 추가 시연 아티스트 (채팅방): (로그인ID, 이름, 색, 상태메시지, 말투 꼬리, 대화)
+DEMO_EXTRA = [
+    ("eunyool", "은율", "#4d8dff", "밤하늘 보는 거 좋아해요 🌙", "", [
+        (4.0, "idol", "{닉네임} 안녕! 은율이야 ☺️ 여기서 자주 얘기하자"),
+        (3.98, "fan", "은율아 반가워!"),
+        (2.0, "idol", "어제 바닷가 갔는데 밤하늘이 진짜 예뻤어. {닉네임}한테도 보여주고 싶었다 🌌"),
+        (1.0, "idol", "요즘 새벽 감성 플레이리스트 만들고 있는데 {닉네임}이 좋아하는 노래도 넣고 싶어. 추천해 줄 수 있어?"),
+        (0.5, "idol", "담요 두르고 바람 쐬는 중~ {닉네임}은 오늘 하루 어땠어? 나는 생각보다 괜찮았어"),
+    ]),
+    ("yechan", "예찬", "#22c39a", "사과밭에서 뛰어노는 중 🐶🍏", " 멍!", [
+        (3.0, "idol", "멍멍! {닉네임} 안녕 나 예찬이야 🐶 오늘 처음 인사하는 거지?"),
+        (2.98, "fan", "예찬아 너무 귀여워ㅠㅠ"),
+        (1.5, "idol", "오늘 사과밭 잔디에서 신나게 뛰어놀았어! 사과는 아직 초록색이라 못 먹었어 🍏"),
+        (0.8, "idol", "방금 귀 쫑긋 세우고 산책 나갈 준비 완료! {닉네임}이랑 같이 잔디밭 뛰어다니면 진짜 신날 것 같아 멍멍"),
+        (0.3, "idol", "{닉네임} 간식 있어? 나 엎드려서 기다리는 중이야… 꼬리 살랑살랑 🐾"),
+    ]),
+]
+DEMO_SUFFIX = {login: suffix for login, _, _, _, suffix, _ in DEMO_EXTRA}
+
+
+def seed_demo_extra(t):
+    for login, name, color, bio, _, msgs in DEMO_EXTRA:
+        if db.execute("SELECT 1 FROM users WHERE username=?", (login,)).fetchone():
+            continue
+        iid = db.execute("INSERT INTO idols(name,agency_id,price,color,joined_at,bio) VALUES (?,?,?,?,?,?)",
+                         (name, None, 4500, color, t - 8 * DAY, bio)).lastrowid
+        uid = make_user(login, "1234", role="idol", idol_id=iid, display=name, t=t)
+        for days, sender, text in msgs:
+            if sender == "idol":
+                db.execute("INSERT INTO messages(idol_id,sender,user_id,content,char_count,created_at) VALUES (?,?,?,?,?,?)",
+                           (iid, "idol", uid, text, count_chars(text), t - days * DAY))
+
+
 def seed_demo(t):
     p = policy()
     own = f"최근 {p['window_days']}일간 활동 기준({p['min_chars']}자) 미달 - 영구 정지"
@@ -284,51 +344,164 @@ def seed_demo(t):
         audit("[시연] '중순 (정지 시연)' 활동 기준 미달로 정지 / 소속사 '잠수 엔터' 전체 정지", banned_at)
     if not db.execute("SELECT 1 FROM users WHERE username=?", (DEMO_FAN,)).fetchone():
         attach_demo(make_user(DEMO_FAN, "1234", display="시연 팬", t=t), t)
+    seed_demo_extra(t)
+    for uname in (DEMO_FAN, ADMIN_EMAIL.split("@")[0] + "_fan"):
+        row = db.execute("SELECT id FROM users WHERE username=?", (uname,)).fetchone()
+        if row:
+            attach_demo(row["id"], t)
+    apply_demo_avatar()
+
+
+DEMO_AVATAR = os.path.join(STATIC, "demo", "jungsoon.png")
+
+
+def apply_demo_avatar():
+    """시연 아티스트 '중순' 프로필 사진(돼지 캐릭터) 적용 — 사진이 없을 때만"""
+    if not os.path.isfile(DEMO_AVATAR):
+        return
+    with open(DEMO_AVATAR, "rb") as f:
+        img = f.read()
+    for login in (DEMO_ACTIVE, DEMO_BANNED):
+        u = db.execute("SELECT id, idol_id FROM users WHERE username=?", (login,)).fetchone()
+        if not u:
+            continue
+        db.execute("UPDATE idols SET avatar=?, avatar_ver=avatar_ver+1 WHERE id=? AND avatar IS NULL", (img, u["idol_id"]))
+        db.execute("UPDATE users SET avatar=?, avatar_ver=avatar_ver+1 WHERE id=? AND avatar IS NULL", (img, u["id"]))
 
 
 # ───────────── 시연용 자동 답장 (중순) ─────────────
 AUTO_REPLY_DELAY = float(os.environ.get("AUTO_REPLY_DELAY", "1.5"))
-AUTO_RULES = [
-    (("안녕", "하이", "hi", "hello", "반가"), "{닉네임} 안녕~! 와줘서 고마워 ☺️ 오늘 하루는 어땠어?"),
-    (("사랑", "좋아해", "최고", "짱"), "나도 {닉네임} 진짜 많이 좋아해 💜 이렇게 말 걸어줘서 너무 고마워"),
-    (("밥", "먹었", "배고", "점심", "저녁", "아침"), "{닉네임}도 밥 꼭 챙겨 먹어야 해! 나는 방금 떡볶이 먹었어 ㅎㅎ"),
-    (("힘들", "피곤", "우울", "슬퍼", "속상", "지쳐"), "{닉네임} 오늘 많이 힘들었구나… 토닥토닥. 내가 옆에서 계속 응원하고 있을게"),
-    (("잘자", "잘 자", "굿밤", "졸려", "자야"), "{닉네임} 잘 자! 좋은 꿈 꾸고 내일 또 얘기하자 🌙"),
-    (("노래", "신곡", "컴백", "앨범", "무대"), "신곡 진짜 열심히 준비 중이야! {닉네임}한테 제일 먼저 들려주고 싶다 🎧"),
-    (("보고싶", "보고 싶", "만나"), "나도 {닉네임} 보고 싶었어! 곧 만날 수 있을 거야 약속 🤙"),
-    (("고마", "감사"), "내가 더 고마워 {닉네임}! 덕분에 오늘도 힘이 난다"),
-    (("ㅋㅋ", "ㅎㅎ", "웃겨"), "ㅋㅋㅋㅋ {닉네임} 웃으니까 나도 기분 좋아진다"),
+AUTO_RULES = [  # (키워드들, 답장 후보들) — 위에서부터 먼저 걸리는 규칙 사용
+    (("안녕", "하이", "hi", "hello", "반가", "왔어", "왔다"), [
+        "{닉네임} 안녕~! 와줘서 고마워 ☺️ 오늘 하루는 어땠어?",
+        "어 {닉네임}이다!! 기다리고 있었어 ㅎㅎ",
+        "{닉네임} 하이하이 👋 오늘도 와줬네 너무 좋다",
+        "안녕 {닉네임}! 방금 딱 {닉네임} 생각하고 있었는데 신기하다"]),
+    (("사랑", "좋아해", "좋아함", "최고", "짱", "멋져", "귀여", "예뻐", "잘생"), [
+        "나도 {닉네임} 진짜 많이 좋아해 💜 이렇게 말 걸어줘서 너무 고마워",
+        "헉 갑자기 그러면 나 부끄러워… 🙈 {닉네임}이 더 최고야",
+        "{닉네임}한테 그런 말 들으면 하루 종일 기분 좋아 ㅎㅎ",
+        "고마워 {닉네임}! 그 말 저장해놓고 힘들 때마다 꺼내볼게 💌"]),
+    (("밥", "먹었", "배고", "점심", "저녁", "아침", "간식", "맛있"), [
+        "{닉네임}도 밥 꼭 챙겨 먹어야 해! 나는 방금 떡볶이 먹었어 ㅎㅎ",
+        "오늘 메뉴 뭐였어? 나는 김치찌개 먹었는데 완전 맛있었어",
+        "배고프면 안 돼 {닉네임}! 맛있는 거 먹고 힘내자 🍚",
+        "나 요즘 마라탕에 빠졌어 ㅋㅋ {닉네임}은 최애 음식 뭐야?"]),
+    (("힘들", "피곤", "우울", "슬퍼", "속상", "지쳐", "짜증", "울고", "ㅠㅠ", "ㅜㅜ"), [
+        "{닉네임} 오늘 많이 힘들었구나… 토닥토닥. 내가 옆에서 계속 응원하고 있을게",
+        "괜찮아 {닉네임}, 오늘은 그냥 푹 쉬어도 돼. 너무 잘하고 있어",
+        "속상한 일 있으면 나한테 다 말해줘. 언제든 들어줄게 🫂",
+        "{닉네임} 힘내! 내일은 분명 더 좋은 일 생길 거야 🍀"]),
+    (("잘자", "잘 자", "굿밤", "졸려", "자야", "자러", "피곤해서"), [
+        "{닉네임} 잘 자! 좋은 꿈 꾸고 내일 또 얘기하자 🌙",
+        "벌써 잘 시간이야? 오늘도 수고 많았어 {닉네임} 💤",
+        "꿈에서 만나 {닉네임} ㅎㅎ 따뜻하게 덮고 자!",
+        "굿밤 {닉네임}~ 내일 아침에 또 메시지 보낼게 ☀️"]),
+    (("노래", "신곡", "컴백", "앨범", "무대", "춤", "안무", "뮤비"), [
+        "신곡 진짜 열심히 준비 중이야! {닉네임}한테 제일 먼저 들려주고 싶다 🎧",
+        "이번 안무 진짜 어려운데 {닉네임} 보러 와줄 거지? 💃",
+        "스포는 못 하지만… 이번 컨셉 진짜 좋아 ㅎㅎ 기대해줘 {닉네임}",
+        "무대에서 {닉네임} 찾을 거야! 응원봉 꼭 흔들어줘 🎤"]),
+    (("보고싶", "보고 싶", "만나", "팬싸", "콘서트", "공연"), [
+        "나도 {닉네임} 보고 싶었어! 곧 만날 수 있을 거야 약속 🤙",
+        "공연장에서 {닉네임} 얼굴 보면 진짜 행복할 것 같아",
+        "조금만 기다려줘 {닉네임}! 꼭 만나러 갈게",
+        "{닉네임} 보고 싶어서 사진 계속 보고 있었어 ㅎㅎ"]),
+    (("고마", "감사", "땡큐", "thank"), [
+        "내가 더 고마워 {닉네임}! 덕분에 오늘도 힘이 난다",
+        "고맙긴~ 우리 사이에 ㅎㅎ 항상 고마워 {닉네임}",
+        "{닉네임} 있어서 내가 더 든든해 💜"]),
+    (("ㅋㅋ", "ㅎㅎ", "웃겨", "웃기", "재밌"), [
+        "ㅋㅋㅋㅋ {닉네임} 웃으니까 나도 기분 좋아진다",
+        "아 {닉네임} 진짜 웃겨 ㅋㅋㅋ 나 빵 터졌어",
+        "{닉네임}이랑 얘기하면 시간 가는 줄 모르겠어 ㅋㅋ"]),
+    (("날씨", "비 와", "비와", "눈 와", "춥", "더워", "덥"), [
+        "오늘 날씨 진짜 변덕스럽다… {닉네임} 감기 조심해!",
+        "추우면 따뜻하게 입고 나가 {닉네임} 🧣",
+        "이런 날엔 집에서 노래 들으면서 쉬는 게 최고야 ㅎㅎ"]),
+    (("학교", "시험", "공부", "숙제", "회사", "출근", "일하", "알바"), [
+        "{닉네임} 오늘도 열심히 했구나! 진짜 대단해 👏",
+        "시험 잘 볼 거야 {닉네임}! 내가 기도할게 🙏",
+        "일하느라 고생 많았어. 끝나고 맛있는 거 먹자 {닉네임}",
+        "{닉네임} 화이팅!! 끝나면 나한테 자랑하러 와야 해"]),
+    (("뭐해", "뭐 해", "뭐하", "머해"), [
+        "나 지금 연습 끝나고 쉬는 중이야 ㅎㅎ {닉네임}은 뭐 해?",
+        "{닉네임}한테 메시지 보내고 있지 뭐해 ㅋㅋ",
+        "방금 숙소 와서 누웠어~ {닉네임} 생각나서 들어왔어"]),
 ]
-AUTO_DEFAULT = ["'{q}' 라니 ㅎㅎ {닉네임} 얘기 듣는 거 너무 좋아. 더 얘기해 줘!",
-                "헉 진짜? {닉네임} 얘기 완전 궁금해 ㅎㅎ",
-                "{닉네임} 덕분에 오늘도 힘이 난다 💜 계속 같이 있어 줘!"]
+AUTO_EMOTICON = [
+    "이모티콘 너무 귀엽다 ㅋㅋㅋ {닉네임}이 직접 만든 거야? 나도 갖고 싶다",
+    "헉 이거 뭐야 ㅋㅋㅋㅋ 너무 귀여워서 캡처했어 📸",
+    "{닉네임} 이모티콘 장인이다 ㅋㅋ 나도 하나 만들어줘!",
+    "이거 보고 웃음 터졌어 ㅋㅋㅋ {닉네임} 센스 뭐야",
+    "아 귀여워 🥹 이 이모티콘 우리 팬클럽 공식으로 하자",
+    "{닉네임}이 보낸 이모티콘 보면 하루 피로가 싹 풀려 ㅎㅎ",
+    "ㅋㅋㅋㅋㅋ 이거 나 닮았는데?! {닉네임} 혹시 나 그린 거야?",
+    "이모티콘으로 대답하는 {닉네임} 너무 귀엽잖아 💜",
+]
+AUTO_QUESTION = [
+    "음~ 좋은 질문이다! 나는 {닉네임} 생각이 더 궁금한데? ㅎㅎ",
+    "그건 비밀~ 🤫 나중에 {닉네임}한테만 살짝 알려줄게",
+    "오 그거 진짜 고민되는 질문이다 ㅋㅋ {닉네임}은 어떻게 생각해?",
+    "답은… 다음 라이브에서 알려줄게! 꼭 와야 해 {닉네임}",
+]
+AUTO_MASKED = [
+    "앗 그런 말은 안 돼 ㅠㅠ 우리 예쁜 말만 하자 {닉네임}!",
+    "{닉네임}~ 그런 말 하면 나 속상해 🥲 다른 얘기 하자!",
+    "삐빅 🚨 고운 말 쓰기 캠페인 중이야 {닉네임} ㅎㅎ",
+]
+AUTO_DEFAULT = [
+    "'{q}' 라니 ㅎㅎ {닉네임} 얘기 듣는 거 너무 좋아. 더 얘기해 줘!",
+    "헉 진짜? {닉네임} 얘기 완전 궁금해 ㅎㅎ",
+    "{닉네임} 덕분에 오늘도 힘이 난다 💜 계속 같이 있어 줘!",
+    "오~ 그렇구나! {닉네임}이랑 얘기하는 시간이 제일 좋아",
+    "ㅎㅎ {닉네임} 말투 너무 귀엽다. 계속 말 걸어줘!",
+    "그랬구나~ 나도 오늘 비슷한 생각 했는데 신기하다 {닉네임}",
+    "{닉네임} 메시지 올 때마다 폰 확인하게 돼 ㅋㅋ",
+    "응응 다 듣고 있어 {닉네임}! 오늘 있었던 일 더 말해줘",
+]
+_last_auto = {"text": None}
+
+
+DEMO_REPLY_LOGINS = (DEMO_ACTIVE,) + tuple(x[0] for x in DEMO_EXTRA)
 
 
 def is_demo_idol(idol_id):
-    return bool(db.execute("SELECT 1 FROM users WHERE username=? AND idol_id=?", (DEMO_ACTIVE, idol_id)).fetchone())
+    return bool(db.execute(f"SELECT 1 FROM users WHERE idol_id=? AND username IN ({','.join('?' * len(DEMO_REPLY_LOGINS))})",
+                           (idol_id, *DEMO_REPLY_LOGINS)).fetchone())
+
+
+def _pick(options):
+    """같은 답장이 연달아 나오지 않게 고름"""
+    pool = [o for o in options if o != _last_auto["text"]] or options
+    choice = pool[secrets.randbelow(len(pool))]
+    _last_auto["text"] = choice
+    return choice
 
 
 def auto_reply_text(kind, content):
     if kind == "emoticon":
-        return "이모티콘 너무 귀엽다 ㅋㅋㅋ {닉네임}이 직접 만든 거야? 나도 갖고 싶다"
+        return _pick(AUTO_EMOTICON)
+    if "**" in content:                       # 비속어가 마스킹된 메시지
+        return _pick(AUTO_MASKED)
     low = content.lower()
-    for keys, reply in AUTO_RULES:
+    for keys, replies in AUTO_RULES:
         if any(k in low for k in keys):
-            return reply
+            return _pick(replies)
     if content.rstrip().endswith("?"):
-        return "음~ 좋은 질문이다! 나는 {닉네임} 생각이 더 궁금한데? ㅎㅎ"
+        return _pick(AUTO_QUESTION)
     q = content if len(content) <= 15 else content[:15] + "…"
-    return AUTO_DEFAULT[secrets.randbelow(len(AUTO_DEFAULT))].replace("{q}", q)
+    return _pick(AUTO_DEFAULT).replace("{q}", q)
 
 
 def auto_reply(idol_id, kind, content):
     try:
         with lock:
             idol = db.execute("SELECT * FROM idols WHERE id=? AND status='active'", (idol_id,)).fetchone()
-            acc = db.execute("SELECT id FROM users WHERE username=?", (DEMO_ACTIVE,)).fetchone()
+            acc = db.execute("SELECT id, username FROM users WHERE role='idol' AND idol_id=?", (idol_id,)).fetchone()
             if not idol or not acc:
                 return
-            text = auto_reply_text(kind, content)
+            text = auto_reply_text(kind, content) + DEMO_SUFFIX.get(acc["username"], "")
             db.execute("INSERT INTO messages(idol_id,sender,user_id,content,char_count,created_at) VALUES (?,?,?,?,?,?)",
                        (idol_id, "idol", acc["id"], text, count_chars(text), now()))
             db.commit()
@@ -338,7 +511,8 @@ def auto_reply(idol_id, kind, content):
 
 def attach_demo(user_id, t):
     """시연 팬 계정에 중순 정상 방(구독 중) + 정지 방(환불 완료)을 연결"""
-    for login, msgs in ((DEMO_ACTIVE, DEMO_ACTIVE_MSGS), (DEMO_BANNED, DEMO_BANNED_MSGS)):
+    rooms = [(DEMO_ACTIVE, DEMO_ACTIVE_MSGS), (DEMO_BANNED, DEMO_BANNED_MSGS)] + [(x[0], x[5]) for x in DEMO_EXTRA]
+    for login, msgs in rooms:
         idol = db.execute("SELECT i.* FROM idols i JOIN users u ON u.idol_id=i.id WHERE u.username=?", (login,)).fetchone()
         if not idol or db.execute("SELECT 1 FROM subscriptions WHERE user_id=? AND idol_id=?",
                                   (user_id, idol["id"])).fetchone():
@@ -368,7 +542,8 @@ def init_db():
                                 ("role", "TEXT NOT NULL DEFAULT 'fan'"), ("idol_id", "INTEGER"),
                                 ("avatar", "BLOB"), ("bio", "TEXT"), ("avatar_ver", "INTEGER NOT NULL DEFAULT 0")],
                       "idols": [("avatar", "BLOB"), ("bio", "TEXT"), ("avatar_ver", "INTEGER NOT NULL DEFAULT 0")],
-                      "messages": [("kind", "TEXT NOT NULL DEFAULT 'text'"), ("emoticon_id", "INTEGER")]}
+                      "messages": [("kind", "TEXT NOT NULL DEFAULT 'text'"), ("emoticon_id", "INTEGER"),
+                                   ("edited_at", "REAL"), ("deleted", "INTEGER NOT NULL DEFAULT 0")]}
         for table, cols in migrations.items():
             have = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
             for col, typ in cols:
@@ -476,7 +651,7 @@ def idol_view(idol, user_id, t):
     if idol["status"] == "active":
         d["activity"] = idol_activity(idol, t)
     last = db.execute("SELECT id, kind, content, created_at FROM messages WHERE idol_id=? AND sender='idol' "
-                      "ORDER BY created_at DESC, id DESC LIMIT 1", (idol["id"],)).fetchone()
+                      "AND deleted=0 ORDER BY created_at DESC, id DESC LIMIT 1", (idol["id"],)).fetchone()
     if last:
         d["last_message"] = {"id": last["id"], "created_at": last["created_at"],
                              "content": (("(이모티콘)" if last["kind"] == "emoticon" else last["content"])
@@ -508,8 +683,10 @@ def fan_room(u, idol, t):
 
 def msg_view(r, nickname=None):
     content = r["content"].replace(NICK_TOKEN, nickname) if nickname and r["sender"] == "idol" else r["content"]
-    return {"id": r["id"], "sender": r["sender"], "kind": r["kind"], "content": content,
-            "emoticon": f"/emo/{r['emoticon_id']}.png" if r["emoticon_id"] else None,
+    deleted = bool(r["deleted"])
+    return {"id": r["id"], "sender": r["sender"], "kind": "deleted" if deleted else r["kind"],
+            "content": "" if deleted else content, "edited": bool(r["edited_at"]) and not deleted,
+            "emoticon": f"/emo/{r['emoticon_id']}.png" if r["emoticon_id"] and not deleted else None,
             "created_at": r["created_at"], "user_id": r["user_id"],
             "fan_name": r["fan_name"] if "fan_name" in r.keys() else None,
             "fan_avatar": (f"/img/user/{r['user_id']}?v={r['fan_avatar_ver']}"
@@ -528,7 +705,7 @@ def parse_message(b, u):
     limit = 2000 if u["role"] == "idol" else 300
     if not content or len(content) > limit:
         raise ApiError(400, f"메시지는 1~{limit}자로 입력하세요.")
-    return "text", content, None
+    return "text", mask_bad(content), None
 
 
 # ───────────── HTTP ─────────────
@@ -727,7 +904,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "아이디는 한글/영문/숫자/_ 만 사용할 수 있어요.")
                 if db.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
                     raise ApiError(409, "이미 사용 중인 아이디입니다.")
-                uid = make_user(username, pw, display=(b.get("nickname") or "").strip() or None, t=t)
+                uid = make_user(username, pw, display=mask_bad((b.get("nickname") or "").strip()) or None, t=t)
                 role = "fan"
             else:
                 u = db.execute("SELECT * FROM users WHERE username=? AND provider='local'", (username,)).fetchone()
@@ -746,6 +923,28 @@ class Handler(BaseHTTPRequestHandler):
             if not row:
                 raise ApiError(404, "시연 계정이 없습니다.")
             return {"token": new_session(row["id"]), "role": "fan"}
+
+        if parts == ["auth", "demo-as"] and P:
+            # 시연 모드 역할 선택: 일반인(시연 팬) / 아티스트(중순) / 관리자
+            if not DEV_MODE:
+                raise ApiError(404, "not found")
+            role = b.get("role")
+            if role == "fan":
+                row = db.execute("SELECT id FROM users WHERE username=?", (DEMO_FAN,)).fetchone()
+            elif role == "idol":
+                row = db.execute("SELECT u.id FROM users u JOIN idols i ON i.id=u.idol_id "
+                                 "WHERE u.username=? AND i.status='active'", (DEMO_ACTIVE,)).fetchone()
+                if not row:
+                    raise ApiError(403, "시연 아티스트 '중순'이 정지된 상태예요. 관리자 > 데이터 초기화 후 다시 시도하세요.")
+            elif role == "admin":
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    raise ApiError(403, "관리자 시연은 서버 PC에서만 가능해요. 다른 기기에서는 관리자 계정으로 로그인하세요.")
+                row = db.execute("SELECT id FROM users WHERE username=?", (ADMIN_EMAIL,)).fetchone()
+            else:
+                raise ApiError(400, "역할을 선택하세요.")
+            if not row:
+                raise ApiError(404, "시연 계정이 없습니다.")
+            return {"token": new_session(row["id"]), "role": role}
 
         if parts == ["auth", "demo"] and P:
             provider = b.get("provider")
@@ -778,8 +977,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if parts == ["profile"] and P:
             u = self.user()
-            name = (b.get("name") or "").strip()
-            bio = (b.get("bio") or "").strip()
+            name = mask_bad((b.get("name") or "").strip())
+            bio = mask_bad((b.get("bio") or "").strip())
             if not 1 <= len(name) <= 12:
                 raise ApiError(400, "이름은 1~12자로 입력하세요.")
             if len(bio) > 60:
@@ -811,6 +1010,33 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("UPDATE users SET pw_salt=?, pw_hash=? WHERE id=?", (salt, hash_pw(new, salt), u["id"]))
             return {"ok": True}
 
+        if len(parts) == 3 and parts[0] == "messages" and parts[1].isdigit() and parts[2] in ("edit", "delete") and P:
+            # 길게 눌러 수정/삭제: 본인이 보낸 메시지만
+            u = self.user()
+            msg = db.execute("SELECT * FROM messages WHERE id=? AND deleted=0", (int(parts[1]),)).fetchone()
+            if not msg or msg["user_id"] != u["id"] or msg["sender"] != ("idol" if u["role"] == "idol" else "fan"):
+                raise ApiError(403, "내가 보낸 메시지만 수정·삭제할 수 있어요.")
+            idol = db.execute("SELECT status FROM idols WHERE id=?", (msg["idol_id"],)).fetchone()
+            if not idol or idol["status"] != "active":
+                raise ApiError(403, "정지된 아티스트의 대화방은 수정할 수 없어요.")
+            if parts[2] == "delete":
+                # 삭제하면 활동 글자 수에서도 빠짐 (쓰고 지우기로 기준 회피 방지)
+                db.execute("UPDATE messages SET deleted=1, char_count=0 WHERE id=?", (msg["id"],))
+                return {"ok": True}
+            if msg["kind"] != "text":
+                raise ApiError(400, "텍스트 메시지만 수정할 수 있어요.")
+            content = (b.get("content") or "").strip()
+            if u["role"] == "idol":
+                limit = 2000
+            else:
+                limit = fan_room(u, db.execute("SELECT * FROM idols WHERE id=?", (msg["idol_id"],)).fetchone(), t)["reply_limit"]
+            if not content or len(content) > limit:
+                raise ApiError(400, f"메시지는 1~{limit}자로 입력하세요.")
+            content = mask_bad(content)
+            cc = count_chars(content) if msg["sender"] == "idol" else 0
+            db.execute("UPDATE messages SET content=?, char_count=?, edited_at=? WHERE id=?", (content, cc, t, msg["id"]))
+            return {"ok": True, "char_count": cc}
+
         if parts == ["notifications", "read"] and P:
             u = self.user()
             db.execute("UPDATE notifications SET read=1 WHERE user_id=?", (u["id"],))
@@ -820,7 +1046,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["emoticons"]:
             u = self.user()
             if P:
-                name = (b.get("name") or "").strip()[:20] or "이모티콘"
+                name = mask_bad((b.get("name") or "").strip()[:20]) or "이모티콘"
                 m = re.fullmatch(r"data:image/png;base64,([A-Za-z0-9+/=]+)", b.get("image") or "")
                 if not m:
                     raise ApiError(400, "이미지 형식이 올바르지 않습니다.")
@@ -884,7 +1110,7 @@ class Handler(BaseHTTPRequestHandler):
                 return {"messages": [msg_view(r, room["nickname"]) for r in rows], "room": room,
                         "idol": idol_view(idol, u["id"], t), "now": t}
             if action == "nickname" and P:
-                nick = (b.get("nickname") or "").strip()
+                nick = mask_bad((b.get("nickname") or "").strip())
                 if not 1 <= len(nick) <= 10:
                     raise ApiError(400, "닉네임은 1~10자로 입력하세요.")
                 db.execute("INSERT OR REPLACE INTO fan_profiles(user_id,idol_id,nickname) VALUES (?,?,?)",
@@ -1014,6 +1240,15 @@ class Handler(BaseHTTPRequestHandler):
                              (name, agency_id, max(0, int(b.get("price") or 4500)), color, t)).lastrowid
             make_user(login, pw, role="idol", idol_id=iid, display=name, t=t)
             audit(f"[등록] 아티스트 '{name}' ({agency_name or '개인'})", t)
+            return {"ok": True}
+        if len(parts) == 3 and parts[0] == "idols" and parts[2] == "avatar" and P:
+            # 관리자가 아티스트 프로필 사진 등록/변경 (빈 값이면 삭제)
+            idol = db.execute("SELECT id FROM idols WHERE id=?", (int(parts[1]),)).fetchone()
+            if not idol:
+                raise ApiError(404, "아티스트를 찾을 수 없습니다.")
+            img = decode_image(b["avatar"]) if b.get("avatar") else None
+            db.execute("UPDATE idols SET avatar=?, avatar_ver=avatar_ver+1 WHERE id=?", (img, idol["id"]))
+            db.execute("UPDATE users SET avatar=?, avatar_ver=avatar_ver+1 WHERE role='idol' AND idol_id=?", (img, idol["id"]))
             return {"ok": True}
         if len(parts) == 3 and parts[0] == "idols" and parts[2] == "ban" and P:
             idol = db.execute("SELECT * FROM idols WHERE id=? AND status='active'", (int(parts[1]),)).fetchone()

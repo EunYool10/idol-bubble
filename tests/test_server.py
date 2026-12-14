@@ -138,6 +138,17 @@ class PulseTest(unittest.TestCase):
         self.assertEqual(mine["중순"]["status"], "active")
         self.assertEqual(mine["중순 (정지 시연)"]["status"], "banned")
         self.assertEqual(mine["중순 (정지 시연)"]["subscription"]["status"], "refunded")
+        self.assertIn("은율", mine)
+        self.assertIn("예찬", mine)
+        yid = mine["예찬"]["id"]
+        n0 = len(ok(f"/idols/{yid}/messages", token=d)["messages"])
+        ok(f"/idols/{yid}/reply", {"content": "안녕"}, d)
+        for _ in range(50):
+            ym = ok(f"/idols/{yid}/messages", token=d)["messages"]
+            if len(ym) >= n0 + 2:
+                break
+            time.sleep(0.1)
+        self.assertTrue(ym[-1]["content"].endswith("멍!"))
         jid = mine["중순"]["id"]
         before = len(ok(f"/idols/{jid}/messages", token=d)["messages"])
         ok(f"/idols/{jid}/reply", {"content": "밥 먹었어?"}, d)
@@ -147,7 +158,40 @@ class PulseTest(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertEqual(msgs[-1]["sender"], "idol")
-        self.assertIn("별빛", msgs[-1]["content"])  # 닉네임 치환된 자동 답장
+        self.assertNotIn("{닉네임}", msgs[-1]["content"])  # 닉네임 치환된 자동 답장
+
+    def test_demo_role_picker(self):
+        roles = {}
+        for role in ("fan", "idol", "admin"):
+            tok = ok("/auth/demo-as", {"role": role})["token"]
+            roles[role] = ok("/me", token=tok)
+        self.assertEqual(roles["fan"]["username"], "demo")
+        self.assertEqual((roles["idol"]["role"], roles["idol"]["name"]), ("idol", "중순"))
+        self.assertEqual(roles["admin"]["role"], "admin")
+        self.assertEqual(call("/auth/demo-as", {"role": "x"})[0], 400)
+
+    def test_profanity_masked(self):
+        f = self.fan("fan_mask")
+        iid = self.ids["하린"]
+        ok(f"/idols/{iid}/subscribe", {}, f)
+        ok("/idol/post", {"content": "안녕"}, self.idol("harin"))
+        ok(f"/idols/{iid}/reply", {"content": "씨 발 SEX"}, f)
+        ok(f"/idols/{iid}/reply", {"content": "보지마"}, f)
+        texts = [m["content"] for m in ok(f"/idols/{iid}/messages", token=f)["messages"] if m["sender"] == "fan"]
+        self.assertEqual(texts, ["** ***", "보지마"])
+
+    def test_edit_and_delete_own_message(self):
+        h = self.idol("gio")
+        ok("/idol/post", {"content": "가" * 120}, h)
+        mid = ok("/idol/home", token=h)["messages"][-1]["id"]
+        ok(f"/messages/{mid}/edit", {"content": "수정된 메시지"}, h)
+        self.assertTrue(ok("/idol/home", token=h)["messages"][-1]["edited"])
+        f = self.fan("fan_edit")
+        self.assertEqual(call(f"/messages/{mid}/delete", {}, f)[0], 403)  # 남의 메시지
+        ok(f"/messages/{mid}/delete", {}, h)
+        home = ok("/idol/home", token=h)
+        self.assertEqual(home["messages"][-1]["kind"], "deleted")
+        self.assertEqual(home["idol"]["activity"]["chars_7d"], 0)  # 지우면 활동 글자 수에서도 빠짐
 
     # ── 관리자 ──
     def test_admin_switch_and_manual_ban(self):

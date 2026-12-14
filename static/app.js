@@ -110,7 +110,46 @@ async function switchSheet() {
     idols.map(i => h('div', { cls: 'item', onclick: pick(() => switchTo(i.id)) }, avatar(i, 40), h('div', { cls: 'mid' }, h('div', { cls: 't' }, i.name), h('div', { cls: 's' }, i.agency?.name || '개인 활동'))))));
   document.body.append(d);
 }
+/* ───────── 시연 모드: 역할 선택 ───────── */
+const isDemo = () => { try { return sessionStorage.getItem('pulse_demo') === '1'; } catch (e) { return false; } };
+const ROLE_NAME = { fan: '일반인', idol: '아티스트', admin: '관리자' };
+async function enterDemo(role) {
+  try {
+    const r = await api('/auth/demo-as', { role });
+    setToken(r.token); localStorage.removeItem('admin_token');
+    try { sessionStorage.setItem('pulse_demo', '1'); } catch (e) { /* 무시 */ }
+    if (role === 'fan') {
+      const j = (await api('/idols')).idols.find(i => i.name === '중순' && i.subscription);
+      return j ? go('room', j.id) : go('chats');
+    }
+    S.adminTab = 'dash';
+    go(role === 'idol' ? 'idol' : 'admin');
+  } catch (e) { toast(e.message); }
+}
+function pickRole() { api('/logout', {}).catch(() => {}); setToken(''); localStorage.removeItem('admin_token'); go('demo-pick'); }
+function demoPickScreen() {
+  const card = (role, icon, color, title, desc, tag) => h('button', { cls: 'demo-card', onclick: () => enterDemo(role) },
+    h('div', { cls: 'demo-ic', style: `background:${color}` }, icon),
+    h('div', { cls: 'demo-tx' }, h('b', {}, title, tag && h('span', {}, tag)), h('p', {}, desc)),
+    h('i', {}, '›'));
+  return h('div', { cls: 'screen demo-pick' },
+    h('div', { cls: 'demo-head' },
+      h('img', { src: '/icon-192.png', alt: '', width: 64, height: 64, style: 'border-radius:18px' }),
+      h('div', { cls: 'demo-badge' }, '시연 모드'),
+      h('h2', {}, '어떤 화면으로 볼까요?'),
+      h('p', {}, '시연 아티스트 ‘중순’으로 모든 기능을 체험할 수 있어요')),
+    h('div', { cls: 'demo-list' },
+      card('fan', '팬', 'linear-gradient(135deg,#ffd84d,#ffb800)', '일반인 (팬)', '중순의 메시지를 받고 답장해요. 보내면 중순이 자동으로 답장해요. 정지된 방과 환불 내역도 볼 수 있어요.', '추천'),
+      card('idol', '중', 'linear-gradient(135deg,#7c6cff,#ff6b9a)', '아티스트 (중순)', '중순 계정으로 팬들에게 메시지를 보내요. 정지까지 남은 시간과 팬들의 답장을 확인해요.'),
+      card('admin', 'A', 'linear-gradient(135deg,#2b2d36,#111218)', '관리자', '잠수 감시 대시보드, 아티스트·소속사 정지와 환불, 정책 변경과 시간 이동 테스트를 해요.')),
+    h('button', { cls: 'link', style: 'margin:8px auto 30px;display:block', onclick: () => { try { sessionStorage.removeItem('pulse_demo'); } catch (e) { /* 무시 */ } go('login'); } }, '실제 로그인 화면으로 가기'));
+}
+
 function adminBar() {
+  if (isDemo() && S.me && !adminToken()) {
+    document.body.style.setProperty('--bt', '34px');
+    return h('div', { cls: 'admin-bar demo' }, h('span', {}, `시연 모드 · ${ROLE_NAME[S.me.role] || ''} 화면`), h('button', { onclick: pickRole }, '역할 바꾸기'));
+  }
   if (!adminToken() || !S.me || S.me.role === 'admin') { document.body.style.setProperty('--bt', '0px'); return null; }
   document.body.style.setProperty('--bt', '34px');
   return h('div', { cls: 'admin-bar' }, h('span', {}, `관리자 모드 · ${S.me.name}`),
@@ -127,7 +166,7 @@ function actColor(i, now) {
   return a.deadline - now < 2 * 86400 ? '#ff3b30' : '#ff9f0a';
 }
 const actPct = i => i.activity ? Math.min(100, i.activity.chars_7d / i.activity.min_chars * 100) : 0;
-async function logout() { if (await sheet('로그아웃', '로그아웃 할까요?', '로그아웃')) { api('/logout', {}).catch(() => {}); setToken(''); localStorage.removeItem('admin_token'); S.view = 'chats'; render(); } }
+async function logout() { if (await sheet('로그아웃', '로그아웃 할까요?', '로그아웃')) { api('/logout', {}).catch(() => {}); setToken(''); localStorage.removeItem('admin_token'); const d = isDemo(); S.view = d ? 'demo-pick' : 'chats'; render(); } }
 
 /* ───────── 로그인 ───────── */
 function heroArt() {
@@ -197,13 +236,20 @@ async function chatsTab(body) {
   const r = await api('/idols');
   const mine = r.idols.filter(i => i.subscription);
   if (!mine.length) return body.append(h('div', { cls: 'empty' }, '아직 구독한 아티스트가 없어요.', h('br'), h('br'), h('button', { cls: 'btn sm', onclick: () => go('find') }, '아티스트 찾아보기')));
-  mine.sort((a, b) => (b.status === 'active') - (a.status === 'active') || (b.last_message?.created_at || 0) - (a.last_message?.created_at || 0));
+  mine.sort((a, b) => roomPref('pin', b.id) - roomPref('pin', a.id) || (b.status === 'active') - (a.status === 'active') || (b.last_message?.created_at || 0) - (a.last_message?.created_at || 0));
+  const favs = mine.filter(i => roomPref('fav', i.id));
+  if (favs.length) {
+    body.append(h('div', { cls: 'sec', style: 'padding-top:6px' }, '즐겨찾기'));
+    body.append(h('div', { cls: 'fav-row' }, favs.map(i => h('div', { onclick: () => go('room', i.id) }, avatar(i, 52), h('span', {}, i.name)))));
+    body.append(h('div', { cls: 'sec' }, '채팅'));
+  }
   for (const i of mine) {
     const lm = i.last_message;
     const unread = lm && i.status === 'active' && +(localStorage.getItem('seen_' + i.id) || 0) < lm.id;
     const pv = i.status === 'banned' ? '운영정책에 따라 정지된 아티스트입니다.' : !i.subscribed ? '구독이 종료되었어요.' : lm ? lm.content : '아직 도착한 메시지가 없어요.';
     body.append(h('div', { cls: 'row-i', onclick: () => go('room', i.id) }, avatar(i, 52),
-      h('div', { cls: 'mid' }, h('div', { cls: 'nm' }, i.name, i.status === 'banned' && h('span', { cls: 'tag red' }, '정지')), h('div', { cls: 'pv' }, pv)),
+      h('div', { cls: 'mid' }, h('div', { cls: 'nm' }, i.name, roomPref('pin', i.id) && h('span', { cls: 'nm-ic', title: '상단 고정' }, mIcon('pin', true)),
+        roomPref('mute', i.id) && h('span', { cls: 'nm-ic', title: '알림 꺼짐' }, mIcon('bellOff')), i.status === 'banned' && h('span', { cls: 'tag red' }, '정지')), h('div', { cls: 'pv' }, pv)),
       h('div', { cls: 'rt' }, lm ? shortDate(lm.created_at, r.now) : '', unread ? h('span', { cls: 'unread' }, 'N') : h('span', { style: 'height:19px' }))));
   }
 }
@@ -251,7 +297,41 @@ async function profileScreen() {
 }
 
 /* ───────── 공용: 메시지 렌더 (메신저 스타일) ───────── */
-function renderMessages(list, { mineSender, otherName, otherAvatar, fanNames }) {
+/* 길게 누르기(모바일) / 우클릭(PC) → 수정·삭제·복사 */
+function onLongPress(el, fn) {
+  let timer = null, sx = 0, sy = 0;
+  const cancel = () => { clearTimeout(timer); timer = null; el.classList.remove('pressing'); };
+  el.addEventListener('pointerdown', e => {
+    if (e.button === 2) return;
+    sx = e.clientX; sy = e.clientY; el.classList.add('pressing');
+    timer = setTimeout(() => { cancel(); if (navigator.vibrate) navigator.vibrate(15); fn(); }, 480);
+  });
+  el.addEventListener('pointermove', e => { if (timer && Math.hypot(e.clientX - sx, e.clientY - sy) > 8) cancel(); });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => el.addEventListener(ev, cancel));
+  el.addEventListener('contextmenu', e => { e.preventDefault(); cancel(); fn(); });
+}
+function messageMenu(x, { maxLen, reload }) {
+  const items = [];
+  if (x.kind === 'text') items.push(['복사', async () => { try { await navigator.clipboard.writeText(x.content); toast('복사했어요'); } catch (e) { toast('복사할 수 없어요'); } }]);
+  if (x.kind === 'text') items.push(['수정', async () => {
+    const ta = h('textarea', { cls: 'inp', rows: 3, style: 'resize:none;font-size:15px;margin-bottom:6px' });
+    ta.value = x.content;
+    const cnt = h('div', { style: 'font-size:12px;color:var(--sub);text-align:right;margin-bottom:10px' }, `${ta.value.length}/${maxLen()}`);
+    ta.oninput = () => { cnt.textContent = `${ta.value.length}/${maxLen()}`; };
+    if (!await sheet('메시지 수정', '', '수정', '취소', h('div', {}, ta, cnt))) return;
+    try { await api(`/messages/${x.id}/edit`, { content: ta.value }); toast('수정했어요'); reload(); } catch (e) { toast(e.message); }
+  }]);
+  items.push(['삭제', async () => {
+    if (!await sheet('메시지 삭제', '삭제하면 상대방 화면에서도 "삭제된 메시지입니다"로 표시돼요.', '삭제')) return;
+    try { await api(`/messages/${x.id}/delete`, {}); toast('삭제했어요'); reload(); } catch (e) { toast(e.message); }
+  }, true]);
+  const d = h('div', { cls: 'dim', onclick: e => e.target === d && d.remove() }, h('div', { cls: 'sheet', style: 'padding:10px 0 18px' },
+    h('div', { style: 'margin:6px 20px 10px;padding:10px 12px;background:var(--soft);border-radius:12px;font-size:13.5px;color:#555;max-height:72px;overflow:hidden;white-space:pre-wrap' }, x.kind === 'emoticon' ? '(이모티콘)' : x.content),
+    items.map(([t, f, danger]) => h('div', { cls: 'item', onclick: () => { d.remove(); f(); } }, h('div', { cls: 't', style: danger ? 'color:var(--red)' : '' }, t)))));
+  document.body.append(d);
+}
+
+function renderMessages(list, { mineSender, otherName, otherAvatar, fanNames, onAction, query }) {
   const out = [];
   let lastDay = '', lastKey = '', lastMin = -1;
   for (const x of list) {
@@ -262,8 +342,10 @@ function renderMessages(list, { mineSender, otherName, otherAvatar, fanNames }) 
     const min = Math.floor(x.created_at / 60);
     const first = key !== lastKey || min !== lastMin;
     lastKey = key; lastMin = min;
-    const content = x.kind === 'emoticon' ? h('div', { cls: 'b e' }, h('img', { cls: 'emo', src: x.emoticon, alt: '이모티콘' })) : h('div', { cls: 'b' }, x.content);
-    const line = h('div', { cls: 'ln' }, content, h('span', { cls: 'tm' }, clock(x.created_at)));
+    const content = x.kind === 'deleted' ? h('div', { cls: 'b del' }, '삭제된 메시지입니다')
+      : x.kind === 'emoticon' ? h('div', { cls: 'b e' }, h('img', { cls: 'emo', src: x.emoticon, alt: '이모티콘' })) : h('div', { cls: 'b' }, highlightText(x.content, query));
+    if (me && onAction && x.kind !== 'deleted') onLongPress(content, () => onAction(x));
+    const line = h('div', { cls: 'ln' }, content, h('span', { cls: 'tm' }, x.edited ? h('span', { style: 'display:block' }, '수정됨') : null, clock(x.created_at)));
     if (me) { out.push(h('div', { cls: 'm me' + (first ? ' first' : '') }, line)); continue; }
     const name = fanNames ? (x.fan_name || '팬') : otherName;
     const av = fanNames ? avatar({ name, color: '#9fb3c8', avatar: x.fan_avatar }, 40) : otherAvatar();
@@ -307,6 +389,96 @@ function composer({ maxLen, onSend, metaLeft, extraChips }) {
   };
 }
 
+/* ───────── 메신저식 드롭다운 메뉴 ───────── */
+const MI = {
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
+  drawer: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M10 14h4"/>',
+  user: '<circle cx="12" cy="8.5" r="3.8"/><path d="M5 20c1.1-3.4 3.8-5 7-5s5.9 1.6 7 5"/>',
+  tag: '<path d="M4 12V5a1 1 0 0 1 1-1h7l8 8-8 8z"/><circle cx="8.5" cy="8.5" r="1.2"/>',
+  smile: '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 14c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2M9.2 10h.01M14.8 10h.01"/>',
+  doc: '<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h5M10 16h5"/>',
+  out: '<path d="M14 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 16l-4-4 4-4M6 12h10"/>',
+  bell: '<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/>',
+  bellOff: '<path d="M6 16V11a6 6 0 0 1 9.5-4.9M18 11v5l1.5 2H8"/><path d="M10 20a2 2 0 0 0 4 0M4 4l16 16"/>',
+  star: '<path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.4L12 16l-4.9 2.7 1.1-5.4-4-3.7 5.4-.6z"/>',
+  pin: '<path d="M9 4h6l-1 5 3 3v2H7v-2l3-3zM12 14v6"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  img: '<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m20 16-5-5-8 8"/>',
+};
+const mIcon = (n, filled) => { const s = document.createElement('span'); s.className = 'mi'; s.innerHTML = `<svg viewBox="0 0 24 24" fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${MI[n]}</svg>`; return s; };
+function dropMenu(anchor, groups, footer = []) {
+  document.querySelector('.dd-wrap')?.remove();
+  const close = () => wrap.remove();
+  const r = anchor.getBoundingClientRect();
+  const box = h('div', { cls: 'dd', style: `top:${r.bottom + 4}px;right:${Math.max(8, window.innerWidth - r.right)}px` },
+    groups.filter(g => g.length).map((g, gi) => h('div', { cls: 'dd-g' + (gi ? ' sep' : '') }, g.map(it => h('button', { cls: 'dd-i' + (it.danger ? ' danger' : ''), onclick: () => { close(); it.onClick(); } },
+      mIcon(it.icon), h('span', { cls: 'dd-t' }, it.label), it.arrow && h('span', { cls: 'dd-arrow' }, '›'), it.check != null && h('span', { cls: 'dd-check' }, it.check ? '✓' : ''))))),
+    footer.length && h('div', { cls: 'dd-foot' }, footer.map(f => h('button', { title: f.title, cls: f.on ? 'on' : '', onclick: () => { close(); f.onClick(); } }, mIcon(f.icon, f.on)))));
+  const wrap = h('div', { cls: 'dd-wrap', onclick: e => e.target === wrap && close() }, box);
+  document.body.append(wrap);
+}
+/* 채팅방별 개인 설정(이 기기에만 저장): 알림 끄기 / 즐겨찾기 / 상단 고정 */
+const roomPref = (k, id) => { try { return localStorage.getItem(`${k}_${id}`) === '1'; } catch (e) { return false; } };
+const toggleRoomPref = (k, id) => { const v = !roomPref(k, id); try { v ? localStorage.setItem(`${k}_${id}`, '1') : localStorage.removeItem(`${k}_${id}`); } catch (e) { /* 무시 */ } return v; };
+
+/* 채팅방 서랍: 이모티콘 · 링크 모아보기 */
+function openDrawer(title, list) {
+  const emos = list.filter(x => x.kind === 'emoticon');
+  const links = list.filter(x => x.kind === 'text').flatMap(x => (x.content.match(/https?:\/\/[^\s]+/g) || []).map(u => ({ u, x })));
+  const body = h('div', { cls: 'drawer-body' });
+  let tab = 'emo';
+  const tabs = h('div', { cls: 'drawer-tabs' });
+  const draw = () => {
+    tabs.replaceChildren(...[['emo', `이모티콘 ${emos.length}`], ['link', `링크 ${links.length}`]].map(([k, t]) => h('button', { cls: tab === k ? 'on' : '', onclick: () => { tab = k; draw(); } }, t)));
+    if (tab === 'emo') body.replaceChildren(emos.length ? h('div', { cls: 'drawer-grid' }, emos.slice().reverse().map(x => h('div', {}, h('img', { src: x.emoticon, alt: '' }), h('span', {}, fullDate(x.created_at)))))
+      : h('div', { cls: 'empty' }, '주고받은 이모티콘이 없어요.'));
+    else body.replaceChildren(links.length ? links.slice().reverse().map(({ u, x }) => h('a', { cls: 'drawer-link', href: u, target: '_blank', rel: 'noopener' }, mIcon('link'), h('div', {}, h('b', {}, u), h('span', {}, fullDate(x.created_at)))))
+      : h('div', { cls: 'empty' }, '주고받은 링크가 없어요.'));
+  };
+  draw();
+  const d = h('div', { cls: 'drawer' }, h('div', { cls: 'top', style: 'padding-left:4px' }, h('button', { cls: 'ib', onclick: () => d.remove() }, svg('back')), h('h1', { style: 'font-size:17px' }, '채팅방 서랍'), h('span', { style: 'font-size:13px;color:var(--sub);margin-right:12px' }, title)), tabs, body);
+  document.body.append(d);
+}
+function exportChat(title, list, nameOf) {
+  const lines = [`${title} 대화 내보내기 · ${new Date().toLocaleString('ko-KR')}`, ''];
+  let day = '';
+  for (const x of list) {
+    const dl = dayLabel(x.created_at);
+    if (dl !== day) { lines.push('', `--- ${dl} ---`); day = dl; }
+    const body = x.kind === 'emoticon' ? '(이모티콘)' : x.kind === 'deleted' ? '(삭제된 메시지)' : x.content;
+    lines.push(`[${clock(x.created_at)}] ${nameOf(x)}: ${body}`);
+  }
+  const a = h('a', { href: URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })), download: `${title}_대화.txt` });
+  document.body.append(a); a.click(); a.remove();
+  toast('대화 내용을 파일로 저장했어요');
+}
+function highlightText(text, q) {
+  if (!q) return text;
+  const out = []; const low = text.toLowerCase(), ql = q.toLowerCase();
+  let i = 0, k;
+  while ((k = low.indexOf(ql, i)) !== -1) { out.push(text.slice(i, k), h('mark', {}, text.slice(k, k + q.length))); i = k + q.length; }
+  out.push(text.slice(i));
+  return out;
+}
+function searchBar(onChange, onClose) {
+  const inp = h('input', { placeholder: '대화 내용 검색' });
+  const cnt = h('span', { cls: 'sb-cnt' });
+  inp.oninput = () => onChange(inp.value.trim(), n => { cnt.textContent = inp.value.trim() ? `${n}건` : ''; });
+  const bar = h('div', { cls: 'search-bar' }, mIcon('search'), inp, cnt, h('button', { onclick: () => { bar.remove(); onClose(); } }, '닫기'));
+  setTimeout(() => inp.focus());
+  return bar;
+}
+
+function artistSheet(i) {
+  const d = h('div', { cls: 'dim', onclick: e => e.target === d && d.remove() }, h('div', { cls: 'sheet', style: 'text-align:center;padding-top:30px' },
+    h('div', { style: 'display:flex;justify-content:center' }, avatar(i, 96)),
+    h('h3', { style: 'margin:14px 0 4px' }, i.name), i.bio && h('p', { style: 'margin:0 0 6px' }, i.bio),
+    h('div', { style: 'font-size:13px;color:var(--sub);margin-bottom:18px' }, `${i.agency ? i.agency.name : '개인 활동'} · 구독자 ${i.subscribers}명`),
+    h('button', { cls: 'btn line', onclick: () => d.remove() }, '닫기')));
+  document.body.append(d);
+}
+
 /* ───────── 팬: 채팅방 ───────── */
 async function roomScreen() {
   const r0 = await api('/idols/' + S.id), i = r0.idol;
@@ -325,20 +497,33 @@ async function roomScreen() {
   const scr = h('div', { cls: 'screen room' },
     h('div', { cls: 'top' }, h('button', { cls: 'ib', onclick: () => go('chats') }, svg('back')),
       h('div', { cls: 'rt-title' }, h('div', { cls: 'nm' }, i.name, h('span', { style: 'font-size:13px;color:#4a5b6c;font-weight:500' }, i.subscribers)), st),
-      h('button', { cls: 'ib', onclick: () => roomMenu() }, svg('menu'))),
+      h('button', { cls: 'ib', onclick: e => roomMenu(e.currentTarget) }, svg('menu'))),
     strip);
-  async function roomMenu() {
-    const items = [];
-    if (idolNow.subscribed) items.push(['내 닉네임 변경', async () => {
-      const n = await ask(`${i.name}에게 불릴 닉네임`, '1~10자', room?.nickname || '');
-      if (n) { try { await api(`/idols/${i.id}/nickname`, { nickname: n }); toast('닉네임이 바뀌었어요'); sig = ''; load(); } catch (e) { toast(e.message); } }
-    }], ['이모티콘 만들기', () => { S.back = { view: 'room', id: i.id }; go('studio'); }], ['구독 해지', async () => {
-      if (await sheet('구독 해지', '해지 후에는 새 메시지를 받을 수 없어요.\n일반 해지는 환불되지 않습니다.', '해지하기')) { await api(`/idols/${i.id}/unsubscribe`, {}); toast('해지되었어요'); go('room', i.id); }
-    }]);
-    if (!items.length) return;
-    const d = h('div', { cls: 'dim', onclick: e => e.target === d && d.remove() }, h('div', { cls: 'sheet', style: 'padding:12px 0 20px' },
-      items.map(([t, f]) => h('div', { cls: 'item', onclick: () => { d.remove(); f(); } }, h('div', { cls: 't' }, t)))));
-    document.body.append(d);
+  let lastMsgs = [], query = '', onCount = null;
+  function roomMenu(anchor) {
+    const sub = idolNow.subscribed;
+    dropMenu(anchor, [
+      [{ icon: 'search', label: '대화 검색', onClick: () => {
+          scr.querySelector('.search-bar')?.remove();
+          strip.after(searchBar((q, cb) => { query = q; onCount = cb; load(true); }, () => { query = ''; onCount = null; load(true); }));
+        } },
+       { icon: 'drawer', label: '채팅방 서랍', arrow: true, onClick: () => openDrawer(i.name, lastMsgs) }],
+      [{ icon: 'user', label: '아티스트 프로필', onClick: () => artistSheet(idolNow) },
+       ...(sub ? [{ icon: 'tag', label: '내 닉네임 변경', onClick: async () => {
+          const n = await ask(`${i.name}에게 불릴 닉네임`, '1~10자', room?.nickname || '');
+          if (n) { try { await api(`/idols/${i.id}/nickname`, { nickname: n }); toast('닉네임이 바뀌었어요'); load(true); } catch (e) { toast(e.message); } }
+        } }] : []),
+       { icon: 'smile', label: '이모티콘 만들기', onClick: () => { S.back = { view: 'room', id: i.id }; go('studio'); } }],
+      [{ icon: 'doc', label: '대화 내용 내보내기', arrow: true, onClick: () => exportChat(i.name, lastMsgs, x => x.sender === 'fan' ? (room?.nickname || '나') : i.name) }],
+      sub ? [{ icon: 'out', label: '구독 해지', danger: true, onClick: async () => {
+          if (await sheet('구독 해지', '해지 후에는 새 메시지를 받을 수 없어요.\n일반 해지는 환불되지 않습니다.', '해지하기')) { await api(`/idols/${i.id}/unsubscribe`, {}); toast('해지되었어요'); go('room', i.id); }
+        } }] : [],
+    ], [
+      { icon: roomPref('mute', i.id) ? 'bellOff' : 'bell', title: '알림 끄기/켜기', on: roomPref('mute', i.id), onClick: () => toast(toggleRoomPref('mute', i.id) ? '이 채팅방 알림을 껐어요' : '알림을 켰어요') },
+      { icon: 'star', title: '즐겨찾기', on: roomPref('fav', i.id), onClick: () => toast(toggleRoomPref('fav', i.id) ? '즐겨찾기에 추가했어요' : '즐겨찾기에서 뺐어요') },
+      { icon: 'pin', title: '채팅방 상단 고정', on: roomPref('pin', i.id), onClick: () => toast(toggleRoomPref('pin', i.id) ? '채팅 목록 맨 위에 고정했어요' : '고정을 해제했어요') },
+      { icon: 'gear', title: '설정', onClick: () => go('settings') },
+    ]);
   }
   head(i, r0.now);
   const msgs = h('div', { cls: 'msgs' });
@@ -350,19 +535,24 @@ async function roomScreen() {
     try { m = await api(`/idols/${i.id}/messages`); } catch (e) { stopPoll(); return toast(e.message); }
     room = m.room; head(m.idol, m.now);
     if (comp) comp.setMeta(room.replies_left > 0 ? `답장 ${room.replies_left}/${room.replies_per_msg}회 남음` : '아티스트의 다음 메시지를 기다려 주세요');
-    const nsig = m.messages.length + m.idol.status + room.nickname;
+    lastMsgs = m.messages;
+    const nsig = m.messages.map(x => x.id + x.kind + (x.edited ? 'e' : '') + x.content.length).join(',') + m.idol.status + room.nickname + '|' + query;
     if (nsig === sig && !force) return;
     sig = nsig;
     const atBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 120;
     const sub = m.idol.subscription;
     const out = [h('div', { cls: 'sys' }, h('span', {}, `${m.idol.name}님의 메시지를 구독했어요.`, h('br'), `${S.policy.window_days}일간 ${S.policy.min_chars}자 미만 활동 시 구독료 전액 환불`))];
-    out.push(...renderMessages(m.messages, { mineSender: 'fan', otherName: m.idol.name, otherAvatar: () => avatar(m.idol, 40) }));
+    const shown = query ? m.messages.filter(x => x.kind === 'text' && x.content.toLowerCase().includes(query.toLowerCase())) : m.messages;
+    if (onCount) onCount(shown.length);
+    if (query && !shown.length) out.push(h('div', { cls: 'sys' }, h('span', {}, `'${query}' 검색 결과가 없어요.`)));
+    out.push(...renderMessages(shown, { query, mineSender: 'fan', otherName: m.idol.name, otherAvatar: () => avatar(m.idol, 40),
+      onAction: m.idol.status === 'active' ? x => messageMenu(x, { maxLen: () => room?.reply_limit || 20, reload: () => load(true) }) : null }));
     if (m.idol.status === 'banned') out.push(h('div', { cls: 'sys' }, h('span', {}, '운영정책에 따라 영구 정지된 아티스트입니다.', h('br'), m.idol.ban_reason,
       sub?.status === 'refunded' ? [h('br'), h('b', {}, `구독료 ${won(sub.amount)}이 환불되었어요.`)] : null)));
     msgs.replaceChildren(...out);
     const lastIdol = [...m.messages].reverse().find(x => x.sender === 'idol');
     if (lastIdol) localStorage.setItem('seen_' + i.id, lastIdol.id);
-    if (atBottom || force) requestAnimationFrame(() => window.scrollTo(0, document.body.scrollHeight));
+    if ((atBottom || force) && !query) requestAnimationFrame(() => window.scrollTo(0, document.body.scrollHeight));
   }
   if (i.subscribed) {
     comp = composer({
@@ -566,11 +756,13 @@ async function idolScreen() {
   const msgs = h('div', { cls: 'msgs' });
   const titleNm = h('div', { cls: 'nm' }), titleSt = h('div', { cls: 'st' });
   let sig = '', data = null;
-  const menu = () => {
-    const d = h('div', { cls: 'dim', onclick: e => e.target === d && d.remove() }, h('div', { cls: 'sheet', style: 'padding:12px 0 20px' },
-      [['프로필 설정', () => go('settings')], ['이모티콘 만들기', () => { S.back = { view: 'idol' }; go('studio'); }], ['로그아웃', logout]].map(([t, f]) => h('div', { cls: 'item', onclick: () => { d.remove(); f(); } }, h('div', { cls: 't' }, t)))));
-    document.body.append(d);
-  };
+  const menu = e => dropMenu(e.currentTarget, [
+    [{ icon: 'drawer', label: '채팅방 서랍', arrow: true, onClick: () => openDrawer(data?.idol.name || '', data?.messages || []) }],
+    [{ icon: 'user', label: '프로필 설정', onClick: () => go('settings') },
+     { icon: 'smile', label: '이모티콘 만들기', onClick: () => { S.back = { view: 'idol' }; go('studio'); } }],
+    [{ icon: 'doc', label: '대화 내용 내보내기', arrow: true, onClick: () => exportChat(data?.idol.name || '대화', data?.messages || [], x => x.sender === 'idol' ? data.idol.name : (x.fan_name || '팬')) }],
+    [{ icon: 'out', label: '로그아웃', danger: true, onClick: logout }],
+  ], [{ icon: 'gear', title: '설정', onClick: () => go('settings') }]);
   function drawCard(r) {
     const i = r.idol, a = i.activity, rem = a.deadline - r.now, ok = a.chars_7d >= a.min_chars;
     card.replaceChildren(
@@ -584,12 +776,12 @@ async function idolScreen() {
     try { data = await api('/idol/home'); } catch (e) { stopPoll(); toast(e.message); if (/정지/.test(e.message)) { setToken(''); render(); } return; }
     titleNm.textContent = data.idol.name; titleSt.textContent = data.idol.agency ? data.idol.agency.name : '개인 활동';
     drawCard(data);
-    const nsig = data.messages.length;
+    const nsig = data.messages.map(x => x.id + x.kind + (x.edited ? 'e' : '') + x.content.length).join(',');
     if (nsig === sig && !force) return;
     sig = nsig;
     const atBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 120;
     msgs.replaceChildren(h('div', { cls: 'sys' }, h('span', {}, '보내는 메시지는 모든 구독자에게 1:1 대화처럼 전달돼요.', h('br'), `{닉네임}을 넣으면 팬마다 각자의 닉네임으로 바뀌어요.`)),
-      ...renderMessages(data.messages, { mineSender: 'idol', fanNames: true }));
+      ...renderMessages(data.messages, { mineSender: 'idol', fanNames: true, onAction: x => messageMenu(x, { maxLen: () => 2000, reload: () => load(true) }) }));
     if (atBottom || force) requestAnimationFrame(() => window.scrollTo(0, document.body.scrollHeight));
   }
   const comp = composer({
@@ -605,6 +797,23 @@ async function idolScreen() {
   return h('div', { cls: 'screen room' },
     h('div', { cls: 'top', style: 'padding-left:16px' }, h('div', { cls: 'rt-title' }, titleNm, titleSt), h('button', { cls: 'ib', onclick: menu }, svg('menu'))),
     card, msgs, comp.el);
+}
+
+/* 사진 선택 → 320px 정사각형 JPEG(dataURL)로 축소 */
+function pickPhoto(cb) {
+  const file = h('input', { type: 'file', accept: 'image/*', style: 'display:none' });
+  file.onchange = () => {
+    const f = file.files[0]; if (!f) return;
+    const img = new Image();
+    img.onload = () => {
+      const c = h('canvas', { width: 320, height: 320 }), ctx = c.getContext('2d');
+      const k = Math.max(320 / img.width, 320 / img.height);
+      ctx.drawImage(img, (320 - img.width * k) / 2, (320 - img.height * k) / 2, img.width * k, img.height * k);
+      URL.revokeObjectURL(img.src); file.remove(); cb(c.toDataURL('image/jpeg', 0.86));
+    };
+    img.src = URL.createObjectURL(f);
+  };
+  document.body.append(file); file.click();
 }
 
 /* ───────── 관리자 화면 ───────── */
@@ -690,7 +899,9 @@ async function adminScreen() {
       r.idols.map(i => h('tr', {}, h('td', {}, idolCell(i)), h('td', { cls: 'mono' }, i.login_id || '-'), h('td', {}, i.subscribers), h('td', {}, won(i.price)),
         h('td', {}, i.status === 'active' ? h('div', { cls: 'ad-risk-m', style: 'width:200px' }, meter(i), h('span', {}, `${i.activity.chars_7d}/${i.activity.min_chars}자`)) : h('span', { cls: 'ad-muted' }, i.ban_reason)),
         h('td', {}, h('span', { cls: 'ad-pill ' + riskOf(i).cls }, riskOf(i).label)),
-        h('td', { style: 'text-align:right;white-space:nowrap' }, i.status === 'active' && [
+        h('td', { style: 'text-align:right;white-space:nowrap' }, h('button', { cls: 'ad-btn ghost', onclick: () => pickPhoto(async url => {
+            try { await api(`/admin/idols/${i.id}/avatar`, { avatar: url }); toast(`${i.name} 프로필 사진을 바꿨어요`); reload(); } catch (e) { toast(e.message); }
+          }) }, '사진 변경'), i.status === 'active' && [
           h('button', { cls: 'ad-btn ghost', onclick: () => switchTo(i.id) }, '이 계정으로 보기'),
           h('button', { cls: 'ad-btn danger', onclick: () => banIdol(i) }, '정지')]))))));
   }
@@ -776,6 +987,7 @@ async function render() {
   if (!S.token) {
     document.querySelector('.admin-bar')?.remove(); document.body.style.setProperty('--bt', '0px');
     const v = S.view;
+    if (v === 'demo-pick') return $app.replaceChildren(demoPickScreen());
     return $app.replaceChildren(v === 'login-id' ? idLoginScreen(false) : v === 'signup' ? idLoginScreen(true) : loginScreen());
   }
   try {
@@ -816,12 +1028,5 @@ async function render() {
   if (location.hash) history.replaceState(null, '', '/');
 })();
 if (!S.token && !['login-id', 'signup'].includes(S.view)) S.view = 'login';
-if (S.demo) {
-  // 시연 바로가기: 시연 팬 계정으로 자동 입장 후 '중순' 채팅방 열기
-  api('/auth/browse', {}).then(async r => {
-    setToken(r.token); localStorage.removeItem('admin_token');
-    const list = (await api('/idols')).idols;
-    const j = list.find(i => i.name === '중순' && i.subscription);
-    j ? go('room', j.id) : go('chats');
-  }).catch(e => { toast(e.message); render(); });
-} else render();
+if (S.demo) { setToken(''); localStorage.removeItem('admin_token'); S.view = 'demo-pick'; }
+render();
