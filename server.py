@@ -85,7 +85,14 @@ CONFIG = {}
 if os.path.isfile(CONFIG_PATH):
     with open(CONFIG_PATH, encoding="utf-8") as _f:
         CONFIG = json.load(_f)
-BASE_URL = CONFIG.get("base_url", f"http://localhost:{PORT}").rstrip("/")
+# 환경변수로도 설정 가능 (Render 등 호스팅: config.json 없이 사용)
+for _p in ("google", "kakao", "naver"):
+    _id, _sec = os.environ.get(f"{_p.upper()}_CLIENT_ID"), os.environ.get(f"{_p.upper()}_CLIENT_SECRET")
+    if _id:
+        CONFIG[_p] = {"client_id": _id, "client_secret": _sec or ""}
+BASE_URL = (os.environ.get("BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+            or CONFIG.get("base_url") or f"http://localhost:{PORT}").rstrip("/")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD") or "admin1234"   # 호스팅 시 반드시 환경변수로 변경
 ADMIN_EMAIL = (CONFIG.get("admin_email") or "eunyool100208@gmail.com").lower()
 
 OAUTH = {
@@ -277,7 +284,7 @@ def display(u):
 def seed():
     t = now()
     if not db.execute("SELECT 1 FROM users WHERE username=?", (ADMIN_EMAIL,)).fetchone():
-        make_user(ADMIN_EMAIL, "admin1234", role="admin", display="관리자", t=t)
+        make_user(ADMIN_EMAIL, ADMIN_PASSWORD, role="admin", display="관리자", t=t)
     if db.execute("SELECT COUNT(*) c FROM idols").fetchone()["c"]:
         seed_demo(t)
         db.commit()
@@ -992,7 +999,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     raise ApiError(403, "정지된 아티스트예요. 다른 아티스트를 고르거나 관리자 > 데이터 초기화 후 다시 시도하세요.")
             elif role == "admin":
-                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                # 이 PC에서 직접 접속할 때만 허용 (터널/호스팅의 프록시 경유 접속은 차단)
+                proxied = any(self.headers.get(k) for k in ("X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "Forwarded"))
+                if self.client_address[0] not in ("127.0.0.1", "::1") or proxied:
                     raise ApiError(403, "관리자 시연은 서버 PC에서만 가능해요. 다른 기기에서는 관리자 계정으로 로그인하세요.")
                 row = db.execute("SELECT id FROM users WHERE username=?", (ADMIN_EMAIL,)).fetchone()
             else:

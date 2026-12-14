@@ -1,0 +1,20 @@
+# Render 블루프린트: https://render.com/deploy?repo=https://github.com/EunYool10/idol-bubble
+services:
+  - type: web
+    name: pulse
+    runtime: python
+    plan: free
+    buildCommand: "python -m py_compile server.py"
+    startCommand: "python server.py"
+    healthCheckPath: /api/policy
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: DEV_MODE          # 1 = 시연 기능(둘러보기, 역할 선택, 자동 답장, 시간 이동) 켜기
+        value: "1"
+      - key: ADMIN_PASSWORD    # 관리자 비밀번호 (배포할 때 직접 입력)
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false

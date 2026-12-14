@@ -40,6 +40,16 @@ python -m unittest discover -s tests -v
 ```
 GitHub에 올리면 `.github/workflows/ci.yml`이 자동으로 테스트를 실행합니다.
 
+## 인터넷에 올리기 (Render 무료 호스팅)
+1. https://render.com 에서 **GitHub로 가입** → 저장소 `idol-bubble` 접근 허용
+2. https://render.com/deploy?repo=https://github.com/EunYool10/idol-bubble 접속 (저장소의 `render.yaml` 사용)
+3. `ADMIN_PASSWORD`에 관리자 비밀번호 입력 → **Deploy**
+4. 몇 분 뒤 `https://pulse-xxxx.onrender.com` 주소가 생김. 이후 깃허브에 push하면 자동 재배포
+
+- 무료 요금제는 15분 동안 접속이 없으면 잠들고(첫 접속 30초 정도 걸림), 재시작·재배포 시 데이터가 초기화됨(시연 데이터는 자동 생성)
+- 호스팅된 사이트에서는 시연 화면의 '관리자'가 비밀번호 없이 열리지 않음 → 관리자 계정으로 로그인
+- 구글 로그인: Render 환경변수 `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` 입력 + 구글 콘솔 리디렉션 URI에 `https://<주소>/auth/google/callback` 추가
+
 ## 소셜 로그인 켜기
 `config.example.json` → `config.json`으로 복사하고 키 입력. 각 개발자 콘솔에 Redirect URI 등록:
 - 카카오: `http://localhost:8000/auth/kakao/callback` (developers.kakao.com)

@@ -170,6 +170,13 @@ class PulseTest(unittest.TestCase):
         self.assertEqual((roles["idol"]["role"], roles["idol"]["name"]), ("idol", "중순"))
         self.assertEqual(roles["admin"]["role"], "admin")
         self.assertEqual(call("/auth/demo-as", {"role": "x"})[0], 400)
+        # 터널/호스팅(프록시 경유) 접속에서는 관리자 시연 차단
+        req = urllib.request.Request(BASE + "/api/auth/demo-as", data=json.dumps({"role": "admin"}).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "X-Forwarded-For": "1.2.3.4"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req)
+        self.assertEqual(cm.exception.code, 403)
+        cm.exception.close()
         artists = ok("/demo/artists")["artists"]
         names = [x["name"] for x in artists if x["status"] == "active"]
         self.assertEqual(names[:3], ["중순", "은율", "예찬"])
