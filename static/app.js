@@ -331,12 +331,22 @@ function messageMenu(x, { maxLen, reload }) {
   document.body.append(d);
 }
 
+function botIcon() {
+  const s = document.createElement('span'); s.style.display = 'contents';
+  s.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9.5 13h.01M14.5 13h.01M10 16h4"/></svg>';
+  return s;
+}
 function renderMessages(list, { mineSender, otherName, otherAvatar, fanNames, onAction, query }) {
   const out = [];
   let lastDay = '', lastKey = '', lastMin = -1;
   for (const x of list) {
     const dl = dayLabel(x.created_at);
     if (dl !== lastDay) { out.push(h('div', { cls: 'day' }, h('span', {}, dl))); lastDay = dl; lastKey = ''; }
+    if (x.sender === 'system') {
+      out.push(h('div', { cls: 'm first bot' }, h('div', { cls: 'av bot-av', style: 'width:40px;height:40px' }, botIcon()),
+        h('div', {}, h('div', { cls: 'who' }, '시스템 봇'), h('div', { cls: 'ln' }, h('div', { cls: 'b bot-b' }, x.content), h('span', { cls: 'tm' }, clock(x.created_at))))));
+      lastKey = 'system'; continue;
+    }
     const me = x.sender === mineSender;
     const key = x.sender + ':' + (x.user_id || '');
     const min = Math.floor(x.created_at / 60);
@@ -386,6 +396,12 @@ function composer({ maxLen, onSend, metaLeft, extraChips }) {
     el: h('div', { cls: 'dock' }, meta, extraChips ? h('div', { style: 'display:flex;gap:6px;padding:6px 12px 0' }, extraChips(insert)) : null,
       h('div', { cls: 'composer' }, emoBtn, ta, sendB), panel),
     setMeta: t => { meta.firstChild.textContent = t; sync(); },
+    setLocked: text => {
+      ta.disabled = !!text; emoBtn.disabled = !!text;
+      ta.placeholder = text || '메시지 입력';
+      if (text) { ta.value = ''; panel.style.display = 'none'; sendB.disabled = true; meta.firstChild.textContent = '🚫 채팅 제한 중'; meta.firstChild.style.color = 'var(--red)'; }
+      else meta.firstChild.style.color = '';
+    },
   };
 }
 
@@ -534,7 +550,10 @@ async function roomScreen() {
     let m;
     try { m = await api(`/idols/${i.id}/messages`); } catch (e) { stopPoll(); return toast(e.message); }
     room = m.room; head(m.idol, m.now);
-    if (comp) comp.setMeta(room.replies_left > 0 ? `답장 ${room.replies_left}/${room.replies_per_msg}회 남음` : '아티스트의 다음 메시지를 기다려 주세요');
+    if (comp) {
+      if (room.muted_until) comp.setLocked(`욕설 사용으로 ${clock(room.muted_until)}까지 채팅이 제한됐어요`);
+      else { comp.setLocked(null); comp.setMeta(room.replies_left > 0 ? `답장 ${room.replies_left}/${room.replies_per_msg}회 남음` : '아티스트의 다음 메시지를 기다려 주세요'); }
+    }
     lastMsgs = m.messages;
     const nsig = m.messages.map(x => x.id + x.kind + (x.edited ? 'e' : '') + x.content.length).join(',') + m.idol.status + room.nickname + '|' + query;
     if (nsig === sig && !force) return;
@@ -558,7 +577,12 @@ async function roomScreen() {
     comp = composer({
       maxLen: () => room?.reply_limit || 20,
       onSend: async body => {
-        try { await api(`/idols/${i.id}/reply`, body); await load(true); return true; } catch (e) { toast(e.message); return false; }
+        try {
+          const r = await api(`/idols/${i.id}/reply`, body);
+          if (r.muted) toast(`욕설 ${r.profanity}회 사용으로 5시간 동안 채팅이 제한돼요`);
+          else if (r.profanity) toast(`[시스템] 욕설을 ${r.profanity}회 사용했습니다`);
+          await load(true); return true;
+        } catch (e) { toast(e.message); return false; }
       },
     });
     scr.append(comp.el);
@@ -924,11 +948,14 @@ async function adminScreen() {
   if (t === 'users') {
     const prov = { kakao: ['카카오', '#FEE500', '#3c1e1e'], naver: ['네이버', '#03C75A', '#fff'], google: ['구글', '#fff', '#444'], local: ['아이디', '#f1f1f4', '#555'] };
     main.append(h('div', { cls: 'ad-card flush' }, r.users.length ? h('table', { cls: 'ad-table' },
-      h('tr', {}, ['회원', '아이디', '가입 방식', '활성 구독', '가입일'].map(x => h('th', {}, x))),
+      h('tr', {}, ['회원', '아이디', '가입 방식', '활성 구독', '욕설', '채팅 상태', '가입일'].map(x => h('th', {}, x))),
       r.users.map(u => { const p = prov[u.provider] || [u.provider, '#eee', '#555']; return h('tr', {},
         h('td', {}, h('div', { cls: 'ad-who' }, avatar({ name: u.display_name || u.username, color: '#9fb3c8' }, 34), h('div', {}, h('b', {}, u.display_name || u.username), h('span', {}, `#${u.id}`)))),
         h('td', { cls: 'mono' }, u.username), h('td', {}, h('span', { cls: 'ad-pill', style: `background:${p[1]};color:${p[2]};${u.provider === 'google' ? 'border:1px solid #e3e3e6' : ''}` }, p[0])),
-        h('td', {}, u.subs), h('td', { cls: 'ad-muted' }, fullDate(u.created_at))); })) : h('div', { cls: 'ad-empty' }, '아직 가입한 회원이 없습니다.')));
+        h('td', {}, u.subs), h('td', {}, u.profanity ? h('span', { cls: 'ad-pill ' + (u.profanity >= 3 ? 'red' : 'amber') }, `${u.profanity}회`) : h('span', { cls: 'ad-muted' }, '0')),
+        h('td', {}, u.muted_until && u.muted_until > r.now ? [h('span', { cls: 'ad-pill red' }, `${clock(u.muted_until)}까지 제한`),
+          h('button', { cls: 'ad-btn ghost', onclick: async () => { await api(`/admin/users/${u.id}/unmute`, {}); toast('채팅 제한을 해제했어요'); reload(); } }, '해제')] : h('span', { cls: 'ad-pill green' }, '정상')),
+        h('td', { cls: 'ad-muted' }, fullDate(u.created_at))); })) : h('div', { cls: 'ad-empty' }, '아직 가입한 회원이 없습니다.')));
   }
 
   if (t === 'audit') main.append(h('div', { cls: 'ad-card' }, timeline(r.audit)));

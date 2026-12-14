@@ -180,6 +180,32 @@ class PulseTest(unittest.TestCase):
         texts = [m["content"] for m in ok(f"/idols/{iid}/messages", token=f)["messages"] if m["sender"] == "fan"]
         self.assertEqual(texts, ["** ***", "보지마"])
 
+    def test_profanity_strikes_and_mute(self):
+        f = self.fan("fan_strike")
+        iid = self.ids["유나"]
+        ok(f"/idols/{iid}/subscribe", {}, f)
+        ok("/idol/post", {"content": "안녕"}, self.idol("yuna"))
+        r1 = ok(f"/idols/{iid}/reply", {"content": "ㅅㅂ"}, f)
+        self.assertEqual((r1["profanity"], r1["muted"]), (1, False))
+        ok(f"/idols/{iid}/reply", {"content": "병신"}, f)
+        r3 = ok(f"/idols/{iid}/reply", {"content": "존나"}, f)
+        self.assertTrue(r3["muted"])
+        code, data = call(f"/idols/{iid}/reply", {"content": "안녕"}, f)
+        self.assertEqual(code, 403)
+        self.assertIn("제한", data["error"])
+        m = ok(f"/idols/{iid}/messages", token=f)
+        sys_msgs = [x["content"] for x in m["messages"] if x["sender"] == "system"]
+        self.assertEqual(len(sys_msgs), 3)
+        self.assertTrue(sys_msgs[0].startswith("[시스템] 욕설을 1회 사용했습니다."))
+        self.assertIn("5시간", sys_msgs[-1])
+        self.assertIsNotNone(m["room"]["muted_until"])
+        # 아티스트 화면에는 시스템 안내가 보이지 않음
+        self.assertFalse([x for x in ok("/idol/home", token=self.idol("yuna"))["messages"] if x["sender"] == "system"])
+        # 관리자가 해제
+        uid = ok("/me", token=f)["id"]
+        ok(f"/admin/users/{uid}/unmute", {}, self.admin)
+        self.assertIsNone(ok(f"/idols/{iid}/messages", token=f)["room"]["muted_until"])
+
     def test_edit_and_delete_own_message(self):
         h = self.idol("gio")
         ok("/idol/post", {"content": "가" * 120}, h)

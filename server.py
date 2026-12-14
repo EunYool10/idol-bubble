@@ -28,7 +28,8 @@ DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE, "data.db")
 STATIC = os.path.join(BASE, "static")
 DEFAULT_POLICY = {"window_days": 7, "min_chars": 100, "sub_days": 30}
 REPLY_BASE, REPLY_STEP, REPLY_MAX = 20, 2, 100   # 팬 답장 글자수: 첫날 20자, 하루 +2자, 최대 100자
-REPLIES_PER_MSG = 3                               # 아티스트 메시지 1개당 팬 답장 가능 횟수
+REPLIES_PER_MSG = 3
+PROFANITY_LIMIT, PROFANITY_WINDOW_H, MUTE_HOURS = 3, 24, 5   # 24시간 안에 욕설 3회 → 5시간 채팅 제한                               # 아티스트 메시지 1개당 팬 답장 가능 횟수
 
 lock = threading.RLock()
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -73,6 +74,8 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, text TEXT NOT NULL, cr
 CREATE TABLE IF NOT EXISTS fan_profiles (
   user_id INTEGER NOT NULL, idol_id INTEGER NOT NULL, nickname TEXT NOT NULL,
   PRIMARY KEY (user_id, idol_id));
+CREATE TABLE IF NOT EXISTS profanity_log (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, idol_id INTEGER, created_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_msg_idol ON messages(idol_id, created_at);
 """
 
@@ -185,6 +188,39 @@ def mask_bad(text):
     if not text:
         return text
     return BAD_RE.sub(lambda m: "*" * len(re.sub(r"\s", "", m.group(0))), text)
+
+
+def has_bad(text):
+    return bool(text) and bool(BAD_RE.search(text))
+
+
+def fmt_time(ts):
+    lt = time.localtime(ts)
+    return f"{'오전' if lt.tm_hour < 12 else '오후'} {lt.tm_hour % 12 or 12}:{lt.tm_min:02d}"
+
+
+def profanity_strike(u, idol_id, t):
+    """욕설 1회 기록 + 시스템 봇 안내. 기준 초과 시 5시간 채팅 제한. 반환: 이번 기간 누적 횟수"""
+    db.execute("INSERT INTO profanity_log(user_id,idol_id,created_at) VALUES (?,?,?)", (u["id"], idol_id, t))
+    since = max(t - PROFANITY_WINDOW_H * 3600, u["muted_until"] or 0)   # 제한이 풀린 뒤부터 다시 셈
+    n = db.execute("SELECT COUNT(*) c FROM profanity_log WHERE user_id=? AND created_at>?", (u["id"], since)).fetchone()["c"]
+    if n >= PROFANITY_LIMIT:
+        until = t + MUTE_HOURS * 3600
+        db.execute("UPDATE users SET muted_until=? WHERE id=?", (until, u["id"]))
+        text = (f"[시스템] 욕설을 {n}회 사용했습니다. 운영정책에 따라 {MUTE_HOURS}시간 동안 채팅이 제한됩니다. "
+                f"({fmt_time(until)}에 해제)")
+        audit(f"[채팅 제한] {display(u)} - 욕설 {n}회, {MUTE_HOURS}시간", t)
+    else:
+        text = (f"[시스템] 욕설을 {n}회 사용했습니다. {PROFANITY_WINDOW_H}시간 안에 {PROFANITY_LIMIT}회 사용하면 "
+                f"{MUTE_HOURS}시간 동안 채팅이 제한됩니다. (남은 기회 {PROFANITY_LIMIT - n}회)")
+    db.execute("INSERT INTO messages(idol_id,sender,user_id,content,char_count,created_at) VALUES (?,?,?,?,?,?)",
+               (idol_id, "system", u["id"], text, 0, t + 0.001))
+    return n
+
+
+def check_muted(u, t):
+    if u["muted_until"] and u["muted_until"] > t:
+        raise ApiError(403, f"욕설 사용으로 채팅이 제한된 상태예요. {fmt_time(u['muted_until'])}에 해제돼요.")
 
 
 def count_chars(text):
@@ -445,11 +481,6 @@ AUTO_QUESTION = [
     "오 그거 진짜 고민되는 질문이다 ㅋㅋ {닉네임}은 어떻게 생각해?",
     "답은… 다음 라이브에서 알려줄게! 꼭 와야 해 {닉네임}",
 ]
-AUTO_MASKED = [
-    "앗 그런 말은 안 돼 ㅠㅠ 우리 예쁜 말만 하자 {닉네임}!",
-    "{닉네임}~ 그런 말 하면 나 속상해 🥲 다른 얘기 하자!",
-    "삐빅 🚨 고운 말 쓰기 캠페인 중이야 {닉네임} ㅎㅎ",
-]
 AUTO_DEFAULT = [
     "'{q}' 라니 ㅎㅎ {닉네임} 얘기 듣는 거 너무 좋아. 더 얘기해 줘!",
     "헉 진짜? {닉네임} 얘기 완전 궁금해 ㅎㅎ",
@@ -482,8 +513,6 @@ def _pick(options):
 def auto_reply_text(kind, content):
     if kind == "emoticon":
         return _pick(AUTO_EMOTICON)
-    if "**" in content:                       # 비속어가 마스킹된 메시지
-        return _pick(AUTO_MASKED)
     low = content.lower()
     for keys, replies in AUTO_RULES:
         if any(k in low for k in keys):
@@ -540,7 +569,8 @@ def init_db():
         db.executescript(SCHEMA)
         migrations = {"users": [("display_name", "TEXT"), ("provider", "TEXT NOT NULL DEFAULT 'local'"),
                                 ("role", "TEXT NOT NULL DEFAULT 'fan'"), ("idol_id", "INTEGER"),
-                                ("avatar", "BLOB"), ("bio", "TEXT"), ("avatar_ver", "INTEGER NOT NULL DEFAULT 0")],
+                                ("avatar", "BLOB"), ("bio", "TEXT"), ("avatar_ver", "INTEGER NOT NULL DEFAULT 0"),
+                                ("muted_until", "REAL")],
                       "idols": [("avatar", "BLOB"), ("bio", "TEXT"), ("avatar_ver", "INTEGER NOT NULL DEFAULT 0")],
                       "messages": [("kind", "TEXT NOT NULL DEFAULT 'text'"), ("emoticon_id", "INTEGER"),
                                    ("edited_at", "REAL"), ("deleted", "INTEGER NOT NULL DEFAULT 0")]}
@@ -678,7 +708,8 @@ def fan_room(u, idol, t):
     return {"nickname": prof["nickname"] if prof else display(u), "day_count": days,
             "reply_limit": min(REPLY_BASE + (days - 1) * REPLY_STEP, REPLY_MAX) if days else REPLY_BASE,
             "replies_left": max(0, REPLIES_PER_MSG - used) if last_idol else 0,
-            "replies_per_msg": REPLIES_PER_MSG}
+            "replies_per_msg": REPLIES_PER_MSG,
+            "muted_until": u["muted_until"] if u["muted_until"] and u["muted_until"] > t else None}
 
 
 def msg_view(r, nickname=None):
@@ -1032,6 +1063,10 @@ class Handler(BaseHTTPRequestHandler):
                 limit = fan_room(u, db.execute("SELECT * FROM idols WHERE id=?", (msg["idol_id"],)).fetchone(), t)["reply_limit"]
             if not content or len(content) > limit:
                 raise ApiError(400, f"메시지는 1~{limit}자로 입력하세요.")
+            if u["role"] == "fan":
+                check_muted(u, t)
+                if has_bad(content):
+                    profanity_strike(u, msg["idol_id"], t)
             content = mask_bad(content)
             cc = count_chars(content) if msg["sender"] == "idol" else 0
             db.execute("UPDATE messages SET content=?, char_count=?, edited_at=? WHERE id=?", (content, cc, t, msg["id"]))
@@ -1104,7 +1139,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not db.execute("SELECT 1 FROM subscriptions WHERE user_id=? AND idol_id=?",
                                   (u["id"], idol["id"])).fetchone():
                     raise ApiError(403, "구독 후 메시지를 볼 수 있습니다.")
-                rows = db.execute("SELECT * FROM messages WHERE idol_id=? AND (sender='idol' OR (sender='fan' AND user_id=?)) "
+                rows = db.execute("SELECT * FROM messages WHERE idol_id=? AND (sender='idol' OR (sender IN ('fan','system') AND user_id=?)) "
                                   "ORDER BY created_at, id", (idol["id"], u["id"])).fetchall()
                 room = fan_room(u, idol, t)
                 return {"messages": [msg_view(r, room["nickname"]) for r in rows], "room": room,
@@ -1121,7 +1156,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(403, "정지된 아티스트에게는 메시지를 보낼 수 없습니다.")
                 if not active_sub:
                     raise ApiError(403, "구독 중일 때만 보낼 수 있어요.")
+                check_muted(u, t)
                 kind, content, eid = parse_message(b, u)
+                bad = kind == "text" and has_bad(b.get("content"))
                 room = fan_room(u, idol, t)
                 if room["replies_left"] <= 0:
                     raise ApiError(429, "아티스트의 다음 메시지가 오면 다시 답장할 수 있어요.")
@@ -1129,6 +1166,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, f"지금은 {room['reply_limit']}자까지 보낼 수 있어요. (구독일이 늘수록 늘어나요)")
                 db.execute("INSERT INTO messages(idol_id,sender,user_id,kind,content,emoticon_id,char_count,created_at) "
                            "VALUES (?,?,?,?,?,?,?,?)", (idol["id"], "fan", u["id"], kind, content, eid, 0, t))
+                if bad:
+                    n = profanity_strike(u, idol["id"], t)
+                    return {"ok": True, "profanity": n, "muted": n >= PROFANITY_LIMIT}
                 if is_demo_idol(idol["id"]):
                     threading.Timer(AUTO_REPLY_DELAY + secrets.randbelow(15) / 10, auto_reply,
                                     args=(idol["id"], kind, content)).start()
@@ -1145,7 +1185,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "(us.avatar IS NOT NULL) fan_has_avatar, us.avatar_ver fan_avatar_ver FROM messages m "
                                   "LEFT JOIN users us ON us.id=m.user_id "
                                   "LEFT JOIN fan_profiles fp ON fp.user_id=m.user_id AND fp.idol_id=m.idol_id "
-                                  "WHERE m.idol_id=? "
+                                  "WHERE m.idol_id=? AND m.sender!='system' "
                                   "ORDER BY m.created_at, m.id", (idol["id"],)).fetchall()
                 fan_today = db.execute("SELECT COUNT(DISTINCT user_id) c FROM messages WHERE idol_id=? AND sender='fan' "
                                        "AND created_at>?", (idol["id"], t - DAY)).fetchone()["c"]
@@ -1194,7 +1234,8 @@ class Handler(BaseHTTPRequestHandler):
                 agencies.append({**dict(a), "idols": q("SELECT COUNT(*) FROM idols WHERE agency_id=?", a["id"])})
             users = [dict(r) for r in db.execute(
                 "SELECT u.id, u.username, u.display_name, u.provider, u.created_at, "
-                "(SELECT COUNT(*) FROM subscriptions s WHERE s.user_id=u.id AND s.status='active') subs "
+                "(SELECT COUNT(*) FROM subscriptions s WHERE s.user_id=u.id AND s.status='active') subs, "
+                "(SELECT COUNT(*) FROM profanity_log p WHERE p.user_id=u.id) profanity, u.muted_until "
                 "FROM users u WHERE role='fan' ORDER BY u.id DESC LIMIT 200").fetchall()]
             return {
                 "now": t, "offset_days": float(setting("time_offset", 0)) / DAY, "policy": policy(),
@@ -1241,6 +1282,10 @@ class Handler(BaseHTTPRequestHandler):
             make_user(login, pw, role="idol", idol_id=iid, display=name, t=t)
             audit(f"[등록] 아티스트 '{name}' ({agency_name or '개인'})", t)
             return {"ok": True}
+        if len(parts) == 3 and parts[0] == "users" and parts[2] == "unmute" and P:
+            db.execute("UPDATE users SET muted_until=NULL WHERE id=?", (int(parts[1]),))
+            audit(f"[채팅 제한 해제] 회원 #{parts[1]}", t)
+            return {"ok": True}
         if len(parts) == 3 and parts[0] == "idols" and parts[2] == "avatar" and P:
             # 관리자가 아티스트 프로필 사진 등록/변경 (빈 값이면 삭제)
             idol = db.execute("SELECT id FROM idols WHERE id=?", (int(parts[1]),)).fetchone()
@@ -1270,6 +1315,8 @@ class Handler(BaseHTTPRequestHandler):
             for tb in ("settings", "agencies", "idols", "subscriptions", "refunds", "messages", "notifications", "audit"):
                 db.execute(f"DELETE FROM {tb}")
             db.execute("DELETE FROM fan_profiles")
+            db.execute("DELETE FROM profanity_log")
+            db.execute("UPDATE users SET muted_until=NULL")
             db.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE role='idol')")
             db.execute("DELETE FROM users WHERE role='idol'")
             db.commit()
