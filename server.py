@@ -388,11 +388,11 @@ def seed_demo(t):
     apply_demo_avatar()
 
 
-DEMO_AVATARS = {DEMO_ACTIVE: "jungsoon.png", DEMO_BANNED: "jungsoon.png", "eunyool": "eunyool.png"}
+DEMO_AVATARS = {DEMO_ACTIVE: "jungsoon.png", DEMO_BANNED: "jungsoon.png", "eunyool": "eunyool.png", "yechan": "yechan.png"}
 
 
 def apply_demo_avatar():
-    """시연 아티스트 프로필 사진 적용 (중순=돼지 캐릭터, 은율=사진) — 사진이 없을 때만"""
+    """시연 아티스트 프로필 사진 적용 (중순=돼지 캐릭터, 은율·예찬=사진) — 사진이 없을 때만"""
     for login, fname in DEMO_AVATARS.items():
         path = os.path.join(STATIC, "demo", fname)
         u = db.execute("SELECT id, idol_id FROM users WHERE username=?", (login,)).fetchone()
