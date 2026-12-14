@@ -1,0 +1,1076 @@
+"""
+Pulse - 아이돌 프라이빗 메시지 서비스 (팬 / 아이돌 / 관리자)
+- 표준 라이브러리만 사용: python server.py  (또는 실행.bat 더블클릭)
+- 핵심 정책: 아이돌이 최근 N일 동안 M자 이상 쓰지 않으면
+  -> 아이돌 영구 정지 + 구독자 전액 환불
+  -> 소속사가 있으면 소속사 + 소속 아이돌 전원 정지 + 전원 구독자 환불
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlencode, urlparse, parse_qs, quote
+
+PORT = int(os.environ.get("PORT", "8000"))
+DEV_MODE = os.environ.get("DEV_MODE", "1") == "1"   # 시간 이동/초기화/데모 소셜로그인
+DAY = 86400
+BASE = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE, "data.db")
+STATIC = os.path.join(BASE, "static")
+DEFAULT_POLICY = {"window_days": 7, "min_chars": 100, "sub_days": 30}
+REPLY_BASE, REPLY_STEP, REPLY_MAX = 20, 2, 100   # 팬 답장 글자수: 첫날 20자, 하루 +2자, 최대 100자
+REPLIES_PER_MSG = 3                               # 아티스트 메시지 1개당 팬 답장 가능 횟수
+
+lock = threading.RLock()
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.row_factory = sqlite3.Row
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS agencies (
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', banned_at REAL, ban_reason TEXT);
+CREATE TABLE IF NOT EXISTS idols (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, agency_id INTEGER,
+  price INTEGER NOT NULL DEFAULT 4500, color TEXT NOT NULL DEFAULT '#8b5cf6',
+  joined_at REAL NOT NULL, status TEXT NOT NULL DEFAULT 'active', banned_at REAL, ban_reason TEXT);
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL,
+  pw_salt TEXT NOT NULL, pw_hash TEXT NOT NULL, created_at REAL NOT NULL,
+  display_name TEXT, provider TEXT NOT NULL DEFAULT 'local',
+  role TEXT NOT NULL DEFAULT 'fan', idol_id INTEGER);
+CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS social_accounts (
+  provider TEXT NOT NULL, provider_uid TEXT NOT NULL, user_id INTEGER NOT NULL,
+  PRIMARY KEY (provider, provider_uid));
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, idol_id INTEGER NOT NULL,
+  amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+  started_at REAL NOT NULL, expires_at REAL NOT NULL, ended_at REAL);
+CREATE TABLE IF NOT EXISTS refunds (
+  id INTEGER PRIMARY KEY, subscription_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  idol_id INTEGER NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, idol_id INTEGER NOT NULL, sender TEXT NOT NULL, user_id INTEGER,
+  kind TEXT NOT NULL DEFAULT 'text', content TEXT NOT NULL DEFAULT '', emoticon_id INTEGER,
+  char_count INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS emoticons (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL,
+  image BLOB NOT NULL, created_at REAL NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, text TEXT NOT NULL,
+  created_at REAL NOT NULL, read INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, text TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS fan_profiles (
+  user_id INTEGER NOT NULL, idol_id INTEGER NOT NULL, nickname TEXT NOT NULL,
+  PRIMARY KEY (user_id, idol_id));
+CREATE INDEX IF NOT EXISTS idx_msg_idol ON messages(idol_id, created_at);
+"""
+
+# ───────────── 소셜 로그인 설정 (config.json) ─────────────
+CONFIG_PATH = os.path.join(BASE, "config.json")
+CONFIG = {}
+if os.path.isfile(CONFIG_PATH):
+    with open(CONFIG_PATH, encoding="utf-8") as _f:
+        CONFIG = json.load(_f)
+BASE_URL = CONFIG.get("base_url", f"http://localhost:{PORT}").rstrip("/")
+ADMIN_EMAIL = (CONFIG.get("admin_email") or "eunyool100208@gmail.com").lower()
+
+OAUTH = {
+    "google": {"auth": "https://accounts.google.com/o/oauth2/v2/auth",
+               "token": "https://oauth2.googleapis.com/token",
+               "me": "https://openidconnect.googleapis.com/v1/userinfo", "scope": "openid email profile"},
+    "kakao": {"auth": "https://kauth.kakao.com/oauth/authorize",
+              "token": "https://kauth.kakao.com/oauth/token",
+              "me": "https://kapi.kakao.com/v2/user/me", "scope": ""},
+    "naver": {"auth": "https://nid.naver.com/oauth2.0/authorize",
+              "token": "https://nid.naver.com/oauth2.0/token",
+              "me": "https://openapi.naver.com/v1/nid/me", "scope": ""},
+}
+PROVIDER_NAMES = {"google": "구글", "kakao": "카카오", "naver": "네이버"}
+oauth_states = {}
+
+
+class ApiError(Exception):
+    def __init__(self, code, msg):
+        self.code, self.msg = code, msg
+
+
+def provider_ready(p):
+    c = CONFIG.get(p) or {}
+    return bool(c.get("client_id")) and (p == "kakao" or bool(c.get("client_secret")))
+
+
+def http_json(url, data=None, headers=None):
+    body = urlencode(data).encode() if data is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers or {})
+    if body is not None:
+        req.add_header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+
+def oauth_profile(provider, code, state):
+    c = CONFIG[provider]
+    data = {"grant_type": "authorization_code", "client_id": c["client_id"], "code": code,
+            "redirect_uri": f"{BASE_URL}/auth/{provider}/callback"}
+    if c.get("client_secret"):
+        data["client_secret"] = c["client_secret"]
+    if provider == "naver":
+        data["state"] = state
+    tok = http_json(OAUTH[provider]["token"], data)
+    if "access_token" not in tok:
+        raise ApiError(400, "토큰 발급 실패")
+    me = http_json(OAUTH[provider]["me"], headers={"Authorization": "Bearer " + tok["access_token"]})
+    if provider == "google":
+        if me.get("email_verified") and (me.get("email") or "").lower() == ADMIN_EMAIL:
+            return "__admin__", "관리자"
+        return me["sub"], me.get("name") or me.get("email") or "구글 사용자"
+    if provider == "kakao":
+        nick = (me.get("properties") or {}).get("nickname") or \
+               ((me.get("kakao_account") or {}).get("profile") or {}).get("nickname")
+        return str(me["id"]), nick or "카카오 사용자"
+    r = me.get("response") or {}
+    return r["id"], r.get("nickname") or r.get("name") or "네이버 사용자"
+
+
+# ───────────── 공통 유틸 ─────────────
+def setting(key, default=None):
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)", (key, str(value)))
+
+
+def policy():
+    return {k: int(setting(k, v)) for k, v in DEFAULT_POLICY.items()}
+
+
+def now():
+    return time.time() + float(setting("time_offset", 0))
+
+
+def count_chars(text):
+    return len(re.sub(r"\s", "", text))
+
+
+def hash_pw(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 120_000).hex()
+
+
+def make_user(username, pw, role="fan", idol_id=None, display=None, provider="local", t=None):
+    salt = secrets.token_hex(16) if pw else ""
+    return db.execute("INSERT INTO users(username,pw_salt,pw_hash,created_at,display_name,provider,role,idol_id) "
+                      "VALUES (?,?,?,?,?,?,?,?)",
+                      (username, salt, hash_pw(pw, salt) if pw else "", t or now(), display, provider, role,
+                       idol_id)).lastrowid
+
+
+def new_session(user_id):
+    token = secrets.token_hex(24)
+    db.execute("INSERT INTO sessions(token,user_id) VALUES (?,?)", (token, user_id))
+    return token
+
+
+def audit(text, t):
+    db.execute("INSERT INTO audit(text, created_at) VALUES (?,?)", (text, t))
+
+
+def notify(user_id, text, t):
+    db.execute("INSERT INTO notifications(user_id,text,created_at) VALUES (?,?,?)", (user_id, text, t))
+
+
+PNG_SIG, JPG_SIG = bytes.fromhex("89504e47"), bytes.fromhex("ffd8")
+
+def decode_image(data_url):
+    """프로필 사진 dataURL(JPEG/PNG) -> bytes"""
+    m = re.fullmatch(r"data:image/(?:png|jpeg);base64,([A-Za-z0-9+/=]+)", data_url or "")
+    if not m:
+        raise ApiError(400, "이미지 형식이 올바르지 않습니다.")
+    img = base64.b64decode(m.group(1))
+    if len(img) > 800_000 or not (img[:4] == PNG_SIG or img[:2] == JPG_SIG):
+        raise ApiError(400, "이미지가 너무 크거나 지원하지 않는 형식입니다.")
+    return img
+
+
+def avatar_url(kind, row):
+    return f"/img/{kind}/{row['id']}?v={row['avatar_ver']}" if row["avatar"] else None
+
+
+def display(u):
+    return u["display_name"] or u["username"]
+
+
+def seed():
+    t = now()
+    if not db.execute("SELECT 1 FROM users WHERE username=?", (ADMIN_EMAIL,)).fetchone():
+        make_user(ADMIN_EMAIL, "admin1234", role="admin", display="관리자", t=t)
+    if db.execute("SELECT COUNT(*) c FROM idols").fetchone()["c"]:
+        db.commit()
+        return
+    for n in ("스타라이트 엔터", "블루문 레이블"):
+        db.execute("INSERT OR IGNORE INTO agencies(name) VALUES (?)", (n,))
+    ag = {r["name"]: r["id"] for r in db.execute("SELECT * FROM agencies")}
+    for name, login, agency, price, color in [
+        ("하린", "harin", "스타라이트 엔터", 4500, "#ff6b9a"),
+        ("서준", "seojun", "스타라이트 엔터", 4500, "#4d8dff"),
+        ("유나", "yuna", "블루문 레이블", 4500, "#22c39a"),
+        ("지오", "gio", None, 3900, "#ffa53b"),
+    ]:
+        iid = db.execute("INSERT INTO idols(name,agency_id,price,color,joined_at) VALUES (?,?,?,?,?)",
+                         (name, ag.get(agency), price, color, t)).lastrowid
+        db.execute("DELETE FROM users WHERE username=?", (login,))
+        make_user(login, "1234", role="idol", idol_id=iid, display=name, t=t)
+    seed_demo(t)
+    db.commit()
+
+
+# ───────────── 시연용: 아이돌 '중순' 정상 방 + 정지된 방 ─────────────
+DEMO_ACTIVE, DEMO_BANNED, DEMO_FAN = "jungsoon", "jungsoon_off", "demo"
+DEMO_ACTIVE_MSGS = [  # (며칠 전, 보낸 사람, 내용)
+    (5.0, "idol", "{닉네임} 안녕! 중순이야 ☺️ 드디어 여기서 만나네 반가워"),
+    (4.98, "fan", "중순아 반가워!!"),
+    (3.0, "idol", "오늘 안무 연습만 여섯 시간 했어… 다리가 후들후들한데 {닉네임} 생각하면서 버텼다 ㅎㅎ"),
+    (2.97, "fan", "고생했어 푹 쉬어 ㅠㅠ"),
+    (1.0, "idol", "내일 깜짝 라이브 할지도? 아직 비밀이야 {닉네임}한테만 말해주는 거야 🤫"),
+    (0.25, "idol", "오늘 녹음 끝! 신곡 진짜 좋아서 빨리 들려주고 싶다 조금만 기다려줘"),
+    (0.08, "idol", "{닉네임} 밥은 먹었어? 나는 방금 김치볶음밥 먹었어 오늘도 잘 버티자 우리"),
+]
+DEMO_BANNED_MSGS = [
+    (18.0, "idol", "안녕 {닉네임}! 자주 올게 약속!"),
+    (17.9, "fan", "약속이다!!"),
+    (15.0, "idol", "요즘 바빠서 자주 못 와서 미안해 ㅠㅠ"),
+    (9.0, "idol", "곧 올게…"),
+    (6.0, "fan", "중순아 어디 갔어…?"),
+]
+
+
+def seed_demo(t):
+    p = policy()
+    own = f"최근 {p['window_days']}일간 활동 기준({p['min_chars']}자) 미달 - 영구 정지"
+    if not db.execute("SELECT 1 FROM users WHERE username=?", (DEMO_ACTIVE,)).fetchone():
+        iid = db.execute("INSERT INTO idols(name,agency_id,price,color,joined_at,bio) VALUES (?,?,?,?,?,?)",
+                         ("중순", None, 4500, "#7c6cff", t - 10 * DAY, "오늘도 중순이랑 대화해요 💜")).lastrowid
+        uid = make_user(DEMO_ACTIVE, "1234", role="idol", idol_id=iid, display="중순", t=t)
+        for days, sender, text in DEMO_ACTIVE_MSGS:
+            if sender == "idol":
+                db.execute("INSERT INTO messages(idol_id,sender,user_id,content,char_count,created_at) VALUES (?,?,?,?,?,?)",
+                           (iid, "idol", uid, text, count_chars(text), t - days * DAY))
+    if not db.execute("SELECT 1 FROM users WHERE username=?", (DEMO_BANNED,)).fetchone():
+        db.execute("INSERT OR IGNORE INTO agencies(name) VALUES ('잠수 엔터')")
+        ag = db.execute("SELECT id FROM agencies WHERE name='잠수 엔터'").fetchone()["id"]
+        banned_at = t - 2 * DAY
+        db.execute("UPDATE agencies SET status='banned', banned_at=?, ban_reason=? WHERE id=?",
+                   (banned_at, "소속 아티스트 '중순 (정지 시연)' 활동 기준 미달로 소속사 전체 영구 정지", ag))
+        iid = db.execute("INSERT INTO idols(name,agency_id,price,color,joined_at,status,banned_at,ban_reason,bio) "
+                         "VALUES (?,?,?,?,?,?,?,?,?)", ("중순 (정지 시연)", ag, 4500, "#7c6cff", t - 20 * DAY,
+                                                       "banned", banned_at, own, "자주 올게요!")).lastrowid
+        uid = make_user(DEMO_BANNED, "1234", role="idol", idol_id=iid, display="중순 (정지 시연)", t=t)
+        for days, sender, text in DEMO_BANNED_MSGS:
+            if sender == "idol":
+                db.execute("INSERT INTO messages(idol_id,sender,user_id,content,char_count,created_at) VALUES (?,?,?,?,?,?)",
+                           (iid, "idol", uid, text, count_chars(text), t - days * DAY))
+        audit("[시연] '중순 (정지 시연)' 활동 기준 미달로 정지 / 소속사 '잠수 엔터' 전체 정지", banned_at)
+    if not db.execute("SELECT 1 FROM users WHERE username=?", (DEMO_FAN,)).fetchone():
+        attach_demo(make_user(DEMO_FAN, "1234", display="시연 팬", t=t), t)
+
+
+# ───────────── 시연용 자동 답장 (중순) ─────────────
+AUTO_REPLY_DELAY = float(os.environ.get("AUTO_REPLY_DELAY", "1.5"))
+AUTO_RULES = [
+    (("안녕", "하이", "hi", "hello", "반가"), "{닉네임} 안녕~! 와줘서 고마워 ☺️ 오늘 하루는 어땠어?"),
+    (("사랑", "좋아해", "최고", "짱"), "나도 {닉네임} 진짜 많이 좋아해 💜 이렇게 말 걸어줘서 너무 고마워"),
+    (("밥", "먹었", "배고", "점심", "저녁", "아침"), "{닉네임}도 밥 꼭 챙겨 먹어야 해! 나는 방금 떡볶이 먹었어 ㅎㅎ"),
+    (("힘들", "피곤", "우울", "슬퍼", "속상", "지쳐"), "{닉네임} 오늘 많이 힘들었구나… 토닥토닥. 내가 옆에서 계속 응원하고 있을게"),
+    (("잘자", "잘 자", "굿밤", "졸려", "자야"), "{닉네임} 잘 자! 좋은 꿈 꾸고 내일 또 얘기하자 🌙"),
+    (("노래", "신곡", "컴백", "앨범", "무대"), "신곡 진짜 열심히 준비 중이야! {닉네임}한테 제일 먼저 들려주고 싶다 🎧"),
+    (("보고싶", "보고 싶", "만나"), "나도 {닉네임} 보고 싶었어! 곧 만날 수 있을 거야 약속 🤙"),
+    (("고마", "감사"), "내가 더 고마워 {닉네임}! 덕분에 오늘도 힘이 난다"),
+    (("ㅋㅋ", "ㅎㅎ", "웃겨"), "ㅋㅋㅋㅋ {닉네임} 웃으니까 나도 기분 좋아진다"),
+]
+AUTO_DEFAULT = ["'{q}' 라니 ㅎㅎ {닉네임} 얘기 듣는 거 너무 좋아. 더 얘기해 줘!",
+                "헉 진짜? {닉네임} 얘기 완전 궁금해 ㅎㅎ",
+                "{닉네임} 덕분에 오늘도 힘이 난다 💜 계속 같이 있어 줘!"]
+
+
+def is_demo_idol(idol_id):
+    return bool(db.execute("SELECT 1 FROM users WHERE username=? AND idol_id=?", (DEMO_ACTIVE, idol_id)).fetchone())
+
+
+def auto_reply_text(kind, content):
+    if kind == "emoticon":
+        return "이모티콘 너무 귀엽다 ㅋㅋㅋ {닉네임}이 직접 만든 거야? 나도 갖고 싶다"
+    low = content.lower()
+    for keys, reply in AUTO_RULES:
+        if any(k in low for k in keys):
+            return reply
+    if content.rstrip().endswith("?"):
+        return "음~ 좋은 질문이다! 나는 {닉네임} 생각이 더 궁금한데? ㅎㅎ"
+    q = content if len(content) <= 15 else content[:15] + "…"
+    return AUTO_DEFAULT[secrets.randbelow(len(AUTO_DEFAULT))].replace("{q}", q)
+
+
+def auto_reply(idol_id, kind, content):
+    try:
+        with lock:
+            idol = db.execute("SELECT * FROM idols WHERE id=? AND status='active'", (idol_id,)).fetchone()
+            acc = db.execute("SELECT id FROM users WHERE username=?", (DEMO_ACTIVE,)).fetchone()
+            if not idol or not acc:
+                return
+            text = auto_reply_text(kind, content)
+            db.execute("INSERT INTO messages(idol_id,sender,user_id,content,char_count,created_at) VALUES (?,?,?,?,?,?)",
+                       (idol_id, "idol", acc["id"], text, count_chars(text), now()))
+            db.commit()
+    except Exception as e:  # noqa
+        print("auto_reply error:", e)
+
+
+def attach_demo(user_id, t):
+    """시연 팬 계정에 중순 정상 방(구독 중) + 정지 방(환불 완료)을 연결"""
+    for login, msgs in ((DEMO_ACTIVE, DEMO_ACTIVE_MSGS), (DEMO_BANNED, DEMO_BANNED_MSGS)):
+        idol = db.execute("SELECT i.* FROM idols i JOIN users u ON u.idol_id=i.id WHERE u.username=?", (login,)).fetchone()
+        if not idol or db.execute("SELECT 1 FROM subscriptions WHERE user_id=? AND idol_id=?",
+                                  (user_id, idol["id"])).fetchone():
+            continue
+        start = t - (msgs[0][0] + 0.01) * DAY
+        if idol["status"] == "active":
+            db.execute("INSERT INTO subscriptions(user_id,idol_id,amount,started_at,expires_at) VALUES (?,?,?,?,?)",
+                       (user_id, idol["id"], idol["price"], start, t + 25 * DAY))
+        else:
+            sid = db.execute("INSERT INTO subscriptions(user_id,idol_id,amount,status,started_at,expires_at,ended_at) "
+                             "VALUES (?,?,?,?,?,?,?)", (user_id, idol["id"], idol["price"], "refunded", start,
+                                                        start + 30 * DAY, idol["banned_at"])).lastrowid
+            db.execute("INSERT INTO refunds(subscription_id,user_id,idol_id,amount,reason,created_at) VALUES (?,?,?,?,?,?)",
+                       (sid, user_id, idol["id"], idol["price"], idol["ban_reason"], idol["banned_at"]))
+            notify(user_id, f"'{idol['name']}' 계정이 정지되어 구독료 {idol['price']:,}원이 전액 환불되었습니다.", idol["banned_at"])
+        db.execute("INSERT OR REPLACE INTO fan_profiles(user_id,idol_id,nickname) VALUES (?,?,?)", (user_id, idol["id"], "별빛"))
+        for days, sender, text in msgs:
+            if sender == "fan":
+                db.execute("INSERT INTO messages(idol_id,sender,user_id,content,char_count,created_at) VALUES (?,?,?,?,?,?)",
+                           (idol["id"], "fan", user_id, text, 0, t - days * DAY))
+
+
+def init_db():
+    with lock:
+        db.executescript(SCHEMA)
+        migrations = {"users": [("display_name", "TEXT"), ("provider", "TEXT NOT NULL DEFAULT 'local'"),
+                                ("role", "TEXT NOT NULL DEFAULT 'fan'"), ("idol_id", "INTEGER"),
+                                ("avatar", "BLOB"), ("bio", "TEXT"), ("avatar_ver", "INTEGER NOT NULL DEFAULT 0")],
+                      "idols": [("avatar", "BLOB"), ("bio", "TEXT"), ("avatar_ver", "INTEGER NOT NULL DEFAULT 0")],
+                      "messages": [("kind", "TEXT NOT NULL DEFAULT 'text'"), ("emoticon_id", "INTEGER")]}
+        for table, cols in migrations.items():
+            have = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+            for col, typ in cols:
+                if col not in have:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        db.commit()
+        seed()
+
+
+# ───────────── 핵심: 잠수 감시 & 제재 ─────────────
+def idol_activity(idol, t):
+    p = policy()
+    window, need = p["window_days"] * DAY, p["min_chars"]
+    rows = db.execute("SELECT char_count, created_at FROM messages WHERE idol_id=? AND sender='idol' "
+                      "AND created_at>? ORDER BY created_at DESC", (idol["id"], t - window)).fetchall()
+    total = sum(r["char_count"] for r in rows)
+    grace_end = idol["joined_at"] + window
+    deadline = grace_end
+    if total >= need:
+        acc = 0
+        for r in rows:
+            acc += r["char_count"]
+            if acc >= need:
+                deadline = max(grace_end, r["created_at"] + window)
+                break
+    return {"chars_7d": total, "min_chars": need, "window_days": p["window_days"],
+            "deadline": deadline, "in_grace": t < grace_end}
+
+
+def ban_idols(targets, reasons, t):
+    """targets 아이돌들을 정지하고 활성 구독자에게 전액 환불"""
+    for target in targets:
+        reason = reasons[target["id"]]
+        db.execute("UPDATE idols SET status='banned', banned_at=?, ban_reason=? WHERE id=?",
+                   (t, reason, target["id"]))
+        db.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE idol_id=?)", (target["id"],))
+        subs = db.execute("SELECT * FROM subscriptions WHERE idol_id=? AND status='active' AND expires_at>?",
+                          (target["id"], t)).fetchall()
+        for s in subs:
+            db.execute("UPDATE subscriptions SET status='refunded', ended_at=? WHERE id=?", (t, s["id"]))
+            db.execute("INSERT INTO refunds(subscription_id,user_id,idol_id,amount,reason,created_at) "
+                       "VALUES (?,?,?,?,?,?)", (s["id"], s["user_id"], target["id"], s["amount"], reason, t))
+            notify(s["user_id"], f"'{target['name']}' 계정이 정지되어 구독료 {s['amount']:,}원이 전액 환불되었습니다.", t)
+        audit(f"[정지] {target['name']} - {reason} / 구독자 {len(subs)}명 환불", t)
+
+
+def ban_agency(agency_id, reason, t, cause_idol=None, cause_reason=None):
+    agency = db.execute("SELECT * FROM agencies WHERE id=?", (agency_id,)).fetchone()
+    db.execute("UPDATE agencies SET status='banned', banned_at=?, ban_reason=? WHERE id=?", (t, reason, agency_id))
+    audit(f"[소속사 정지] {agency['name']} - {reason}", t)
+    targets = db.execute("SELECT * FROM idols WHERE agency_id=? AND status='active'", (agency_id,)).fetchall()
+    ban_idols(targets, {i["id"]: (cause_reason if cause_idol and i["id"] == cause_idol["id"] else reason)
+                        for i in targets}, t)
+
+
+def punish_inactive(idol, t):
+    p = policy()
+    own = f"최근 {p['window_days']}일간 활동 기준({p['min_chars']}자) 미달 - 영구 정지"
+    if idol["agency_id"]:
+        ban_agency(idol["agency_id"], f"소속 아티스트 '{idol['name']}' 활동 기준 미달로 소속사 전체 영구 정지",
+                   t, cause_idol=idol, cause_reason=own)
+    else:
+        ban_idols([idol], {idol["id"]: own}, t)
+
+
+def enforce():
+    with lock:
+        t = now()
+        punished = []
+        for idol in db.execute("SELECT * FROM idols WHERE status='active' ORDER BY id").fetchall():
+            if db.execute("SELECT status FROM idols WHERE id=?", (idol["id"],)).fetchone()["status"] != "active":
+                continue
+            act = idol_activity(idol, t)
+            if not act["in_grace"] and act["chars_7d"] < act["min_chars"]:
+                punish_inactive(idol, t)
+                punished.append(idol["name"])
+        db.execute("UPDATE subscriptions SET status='expired', ended_at=expires_at "
+                   "WHERE status='active' AND expires_at<=?", (t,))
+        db.commit()
+        return punished
+
+
+def enforcer_loop():
+    while True:
+        try:
+            enforce()
+        except Exception as e:  # noqa
+            print("enforce error:", e)
+        time.sleep(30)
+
+
+# ───────────── 직렬화 ─────────────
+def idol_view(idol, user_id, t):
+    ag = db.execute("SELECT * FROM agencies WHERE id=?", (idol["agency_id"],)).fetchone() if idol["agency_id"] else None
+    sub = db.execute("SELECT * FROM subscriptions WHERE user_id=? AND idol_id=? ORDER BY id DESC LIMIT 1",
+                     (user_id, idol["id"])).fetchone() if user_id else None
+    d = {"id": idol["id"], "name": idol["name"], "price": idol["price"], "color": idol["color"],
+         "status": idol["status"], "ban_reason": idol["ban_reason"], "banned_at": idol["banned_at"],
+         "joined_at": idol["joined_at"], "bio": idol["bio"] or "", "avatar": avatar_url("idol", idol),
+         "agency": {"id": ag["id"], "name": ag["name"], "status": ag["status"]} if ag else None,
+         "subscription": dict(sub) if sub else None,
+         "subscribed": bool(sub and sub["status"] == "active" and sub["expires_at"] > t),
+         "subscribers": db.execute("SELECT COUNT(*) c FROM subscriptions WHERE idol_id=? AND status='active'",
+                                   (idol["id"],)).fetchone()["c"]}
+    if idol["status"] == "active":
+        d["activity"] = idol_activity(idol, t)
+    last = db.execute("SELECT id, kind, content, created_at FROM messages WHERE idol_id=? AND sender='idol' "
+                      "ORDER BY created_at DESC, id DESC LIMIT 1", (idol["id"],)).fetchone()
+    if last:
+        d["last_message"] = {"id": last["id"], "created_at": last["created_at"],
+                             "content": (("(이모티콘)" if last["kind"] == "emoticon" else last["content"])
+                                         if sub or user_id is None else None)}
+    else:
+        d["last_message"] = None
+    return d
+
+
+NICK_TOKEN = "{닉네임}"
+
+
+def fan_room(u, idol, t):
+    """버블식 팬 상태: 아티스트별 닉네임, 구독 N일째, 답장 글자수 한도(구독일수에 따라 증가), 남은 답장 수"""
+    prof = db.execute("SELECT nickname FROM fan_profiles WHERE user_id=? AND idol_id=?",
+                      (u["id"], idol["id"])).fetchone()
+    first = db.execute("SELECT MIN(started_at) m FROM subscriptions WHERE user_id=? AND idol_id=?",
+                       (u["id"], idol["id"])).fetchone()["m"]
+    days = int((t - first) // DAY) + 1 if first else 0
+    last_idol = db.execute("SELECT MAX(created_at) m FROM messages WHERE idol_id=? AND sender='idol'",
+                           (idol["id"],)).fetchone()["m"]
+    used = db.execute("SELECT COUNT(*) c FROM messages WHERE idol_id=? AND sender='fan' AND user_id=? AND created_at>?",
+                      (idol["id"], u["id"], last_idol or 0)).fetchone()["c"]
+    return {"nickname": prof["nickname"] if prof else display(u), "day_count": days,
+            "reply_limit": min(REPLY_BASE + (days - 1) * REPLY_STEP, REPLY_MAX) if days else REPLY_BASE,
+            "replies_left": max(0, REPLIES_PER_MSG - used) if last_idol else 0,
+            "replies_per_msg": REPLIES_PER_MSG}
+
+
+def msg_view(r, nickname=None):
+    content = r["content"].replace(NICK_TOKEN, nickname) if nickname and r["sender"] == "idol" else r["content"]
+    return {"id": r["id"], "sender": r["sender"], "kind": r["kind"], "content": content,
+            "emoticon": f"/emo/{r['emoticon_id']}.png" if r["emoticon_id"] else None,
+            "created_at": r["created_at"], "user_id": r["user_id"],
+            "fan_name": r["fan_name"] if "fan_name" in r.keys() else None,
+            "fan_avatar": (f"/img/user/{r['user_id']}?v={r['fan_avatar_ver']}"
+                           if "fan_has_avatar" in r.keys() and r["fan_has_avatar"] else None)}
+
+
+def parse_message(b, u):
+    """{content} 또는 {emoticon_id} -> (kind, content, emoticon_id)"""
+    if b.get("emoticon_id"):
+        e = db.execute("SELECT * FROM emoticons WHERE id=? AND user_id=? AND deleted=0",
+                       (int(b["emoticon_id"]), u["id"])).fetchone()
+        if not e:
+            raise ApiError(404, "이모티콘을 찾을 수 없어요.")
+        return "emoticon", "", e["id"]
+    content = (b.get("content") or "").strip()
+    limit = 2000 if u["role"] == "idol" else 300
+    if not content or len(content) > limit:
+        raise ApiError(400, f"메시지는 1~{limit}자로 입력하세요.")
+    return "text", content, None
+
+
+# ───────────── HTTP ─────────────
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def redirect(self, url):
+        if "#error=" in url:
+            head, msg = url.split("#error=", 1)
+            url = head + "#error=" + quote(msg)
+        self.send_response(302)
+        self.send_header("Location", url)
+        self.end_headers()
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 3_000_000:
+            raise ApiError(413, "요청이 너무 큽니다.")
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode())
+        except ValueError:
+            raise ApiError(400, "잘못된 요청 형식입니다.")
+
+    def user(self, role=None):
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:] if auth.startswith("Bearer ") else ""
+        u = db.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?",
+                       (token,)).fetchone() if token else None
+        if not u:
+            raise ApiError(401, "로그인이 필요합니다.")
+        if role and u["role"] != role:
+            raise ApiError(403, "권한이 없습니다.")
+        return u
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def route(self, method):
+        url = urlparse(self.path)
+        path = url.path
+        try:
+            if path.startswith("/auth/"):
+                return self.oauth(path, parse_qs(url.query))
+            m = re.fullmatch(r"/img/(user|idol)/(\d+)", path)
+            if m:
+                return self.profile_image(m.group(1), int(m.group(2)))
+            m = re.fullmatch(r"/emo/(\d+)\.png", path)
+            if m:
+                return self.emoticon_image(int(m.group(1)))
+            if not path.startswith("/api/"):
+                return self.static(path)
+            enforce()
+            with lock:
+                result = self.api(method, path)
+                db.commit()
+            self.send_json(200, result)
+        except ApiError as e:
+            db.rollback()
+            self.send_json(e.code, {"error": e.msg})
+        except Exception as e:  # noqa
+            db.rollback()
+            self.send_json(500, {"error": f"서버 오류: {e}"})
+
+    def static(self, path):
+        if path in ("", "/"):
+            path = "/index.html"
+        full = os.path.normpath(os.path.join(STATIC, path.lstrip("/")))
+        if not full.startswith(STATIC) or not os.path.isfile(full):
+            full = os.path.join(STATIC, "index.html")
+        ctype = {".html": "text/html; charset=utf-8", ".js": "application/javascript", ".css": "text/css",
+                 ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}.get(
+            os.path.splitext(full)[1], "application/octet-stream")
+        with open(full, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def profile_image(self, kind, rid):
+        table = "users" if kind == "user" else "idols"
+        row = db.execute(f"SELECT avatar FROM {table} WHERE id=?", (rid,)).fetchone()
+        if not row or not row["avatar"]:
+            self.send_response(404)
+            self.end_headers()
+            return
+        img = row["avatar"]
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png" if img[:4] == PNG_SIG else "image/jpeg")
+        self.send_header("Content-Length", str(len(img)))
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.end_headers()
+        self.wfile.write(img)
+
+    def emoticon_image(self, eid):
+        row = db.execute("SELECT image FROM emoticons WHERE id=?", (eid,)).fetchone()
+        if not row:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(row["image"])))
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.end_headers()
+        self.wfile.write(row["image"])
+
+    def oauth(self, path, q):
+        parts = path.strip("/").split("/")  # auth/<provider>/<start|callback>
+        if len(parts) != 3 or parts[1] not in OAUTH:
+            return self.redirect("/")
+        provider, step = parts[1], parts[2]
+        if not provider_ready(provider):
+            return self.redirect("/#error=" + PROVIDER_NAMES[provider] + " 로그인 키가 설정되지 않았습니다")
+        c = CONFIG[provider]
+        if step == "start":
+            state = secrets.token_urlsafe(16)
+            oauth_states[state] = (provider, time.time() + 600)
+            params = {"response_type": "code", "client_id": c["client_id"], "state": state,
+                      "redirect_uri": f"{BASE_URL}/auth/{provider}/callback"}
+            if OAUTH[provider]["scope"]:
+                params["scope"] = OAUTH[provider]["scope"]
+            return self.redirect(OAUTH[provider]["auth"] + "?" + urlencode(params))
+        if step == "callback":
+            state = (q.get("state") or [""])[0]
+            code = (q.get("code") or [""])[0]
+            saved = oauth_states.pop(state, None)
+            if not saved or saved[0] != provider or saved[1] < time.time() or not code:
+                return self.redirect("/#error=로그인이 취소되었거나 만료되었습니다")
+            try:
+                uid, nick = oauth_profile(provider, code, state)
+            except Exception:  # noqa
+                return self.redirect("/#error=소셜 로그인에 실패했습니다")
+            with lock:
+                token = self.social_login(provider, uid, nick)
+            return self.redirect("/#token=" + token)
+        return self.redirect("/")
+
+    @staticmethod
+    def social_login(provider, uid, nickname):
+        t = now()
+        if provider == "google" and uid == "__admin__":
+            admin = db.execute("SELECT id FROM users WHERE username=?", (ADMIN_EMAIL,)).fetchone()
+            token = new_session(admin["id"])
+            db.commit()
+            return token
+        row = db.execute("SELECT user_id FROM social_accounts WHERE provider=? AND provider_uid=?",
+                         (provider, uid)).fetchone()
+        if row:
+            user_id = row["user_id"]
+            db.execute("UPDATE users SET display_name=? WHERE id=?", (nickname, user_id))
+        else:
+            user_id = make_user(f"{provider}_{secrets.token_hex(4)}", None, display=nickname, provider=provider, t=t)
+            db.execute("INSERT INTO social_accounts(provider,provider_uid,user_id) VALUES (?,?,?)",
+                       (provider, uid, user_id))
+        token = new_session(user_id)
+        db.commit()
+        return token
+
+    # ---------- API ----------
+    def api(self, method, path):
+        t = now()
+        parts = path.strip("/").split("/")[1:]
+        P = method == "POST"
+        b = self.body() if P else {}
+
+        # ── 공통 / 인증 ──
+        if parts == ["policy"]:
+            return {**policy(), "dev_mode": DEV_MODE, "now": t,
+                    "providers": {p: provider_ready(p) for p in OAUTH}}
+
+        if parts in (["signup"], ["login"]) and P:
+            username = (b.get("username") or "").strip()
+            pw = b.get("password") or ""
+            max_len = 20 if parts == ["signup"] else 80
+            if not (2 <= len(username) <= max_len) or len(pw) < 4:
+                raise ApiError(400, "아이디 2~20자, 비밀번호 4자 이상으로 입력하세요.")
+            if parts == ["signup"]:
+                if not re.fullmatch(r"[A-Za-z0-9_가-힣]+", username):
+                    raise ApiError(400, "아이디는 한글/영문/숫자/_ 만 사용할 수 있어요.")
+                if db.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+                    raise ApiError(409, "이미 사용 중인 아이디입니다.")
+                uid = make_user(username, pw, display=(b.get("nickname") or "").strip() or None, t=t)
+                role = "fan"
+            else:
+                u = db.execute("SELECT * FROM users WHERE username=? AND provider='local'", (username,)).fetchone()
+                if not u or not u["pw_hash"] or not secrets.compare_digest(u["pw_hash"], hash_pw(pw, u["pw_salt"])):
+                    raise ApiError(401, "아이디 또는 비밀번호가 올바르지 않습니다.")
+                if u["role"] == "idol":
+                    idol = db.execute("SELECT status FROM idols WHERE id=?", (u["idol_id"],)).fetchone()
+                    if not idol or idol["status"] != "active":
+                        raise ApiError(403, "영구 정지된 아티스트 계정입니다.")
+                uid, role = u["id"], u["role"]
+            return {"token": new_session(uid), "role": role}
+
+        if parts == ["auth", "browse"] and P:
+            # 로그인 화면 '둘러보기': 시연 팬 계정으로 바로 입장 (중순 정상 방 + 정지 방)
+            row = db.execute("SELECT id FROM users WHERE username=?", (DEMO_FAN,)).fetchone()
+            if not row:
+                raise ApiError(404, "시연 계정이 없습니다.")
+            return {"token": new_session(row["id"]), "role": "fan"}
+
+        if parts == ["auth", "demo"] and P:
+            provider = b.get("provider")
+            if not DEV_MODE or provider not in OAUTH:
+                raise ApiError(404, "not found")
+            token = self.social_login(provider, "demo", f"{PROVIDER_NAMES[provider]} 테스트 사용자")
+            return {"token": token, "role": "fan"}
+
+        if parts == ["logout"] and P:
+            auth = self.headers.get("Authorization", "")
+            db.execute("DELETE FROM sessions WHERE token=?", (auth[7:],))
+            return {"ok": True}
+
+        if parts == ["me"]:
+            u = self.user()
+            base = {"id": u["id"], "username": u["username"], "name": display(u), "role": u["role"],
+                    "bio": u["bio"] or "", "avatar": avatar_url("user", u), "has_password": bool(u["pw_hash"]),
+                    "provider": u["provider"], "now": t}
+            if u["role"] != "fan":
+                return base
+            subs = db.execute("SELECT s.*, i.name idol_name, i.color FROM subscriptions s JOIN idols i ON i.id=s.idol_id "
+                              "WHERE s.user_id=? ORDER BY s.id DESC", (u["id"],)).fetchall()
+            refunds = db.execute("SELECT r.*, i.name idol_name FROM refunds r JOIN idols i ON i.id=r.idol_id "
+                                 "WHERE r.user_id=? ORDER BY r.id DESC", (u["id"],)).fetchall()
+            notis = db.execute("SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50",
+                               (u["id"],)).fetchall()
+            return {**base, "subscriptions": [dict(r) for r in subs], "refunds": [dict(r) for r in refunds],
+                    "notifications": [dict(r) for r in notis], "refund_total": sum(r["amount"] for r in refunds),
+                    "unread": sum(1 for n in notis if not n["read"])}
+
+        if parts == ["profile"] and P:
+            u = self.user()
+            name = (b.get("name") or "").strip()
+            bio = (b.get("bio") or "").strip()
+            if not 1 <= len(name) <= 12:
+                raise ApiError(400, "이름은 1~12자로 입력하세요.")
+            if len(bio) > 60:
+                raise ApiError(400, "상태메시지는 60자까지 입력할 수 있어요.")
+            img = decode_image(b["avatar"]) if b.get("avatar") else None
+            remove = b.get("avatar") == ""
+            if u["role"] == "idol":
+                # 아티스트: 활동명은 관리자만 변경, 사진/상태메시지/테마색은 직접 변경
+                name = u["display_name"]
+                color = b.get("color") if re.fullmatch(r"#[0-9a-fA-F]{6}", b.get("color") or "") else None
+                db.execute("UPDATE idols SET bio=?, color=COALESCE(?, color) WHERE id=?", (bio, color, u["idol_id"]))
+                if img or remove:
+                    db.execute("UPDATE idols SET avatar=?, avatar_ver=avatar_ver+1 WHERE id=?", (img, u["idol_id"]))
+            db.execute("UPDATE users SET display_name=?, bio=? WHERE id=?", (name, bio, u["id"]))
+            if img or remove:
+                db.execute("UPDATE users SET avatar=?, avatar_ver=avatar_ver+1 WHERE id=?", (img, u["id"]))
+            return {"ok": True}
+
+        if parts == ["password"] and P:
+            u = self.user()
+            if not u["pw_hash"]:
+                raise ApiError(400, "소셜 로그인 계정은 비밀번호가 없어요.")
+            if not secrets.compare_digest(u["pw_hash"], hash_pw(b.get("current") or "", u["pw_salt"])):
+                raise ApiError(400, "현재 비밀번호가 올바르지 않습니다.")
+            new = b.get("new") or ""
+            if len(new) < 6:
+                raise ApiError(400, "새 비밀번호는 6자 이상으로 입력하세요.")
+            salt = secrets.token_hex(16)
+            db.execute("UPDATE users SET pw_salt=?, pw_hash=? WHERE id=?", (salt, hash_pw(new, salt), u["id"]))
+            return {"ok": True}
+
+        if parts == ["notifications", "read"] and P:
+            u = self.user()
+            db.execute("UPDATE notifications SET read=1 WHERE user_id=?", (u["id"],))
+            return {"ok": True}
+
+        # ── 이모티콘 (팬/아이돌 공용) ──
+        if parts == ["emoticons"]:
+            u = self.user()
+            if P:
+                name = (b.get("name") or "").strip()[:20] or "이모티콘"
+                m = re.fullmatch(r"data:image/png;base64,([A-Za-z0-9+/=]+)", b.get("image") or "")
+                if not m:
+                    raise ApiError(400, "이미지 형식이 올바르지 않습니다.")
+                img = base64.b64decode(m.group(1))
+                if len(img) > 1_500_000 or not img.startswith(b"\x89PNG"):
+                    raise ApiError(400, "이미지가 너무 크거나 PNG가 아닙니다.")
+                if db.execute("SELECT COUNT(*) c FROM emoticons WHERE user_id=? AND deleted=0",
+                              (u["id"],)).fetchone()["c"] >= 48:
+                    raise ApiError(400, "이모티콘은 최대 48개까지 만들 수 있어요.")
+                eid = db.execute("INSERT INTO emoticons(user_id,name,image,created_at) VALUES (?,?,?,?)",
+                                 (u["id"], name, img, t)).lastrowid
+                return {"id": eid, "url": f"/emo/{eid}.png"}
+            rows = db.execute("SELECT id,name,created_at FROM emoticons WHERE user_id=? AND deleted=0 ORDER BY id DESC",
+                              (u["id"],)).fetchall()
+            return {"emoticons": [{**dict(r), "url": f"/emo/{r['id']}.png"} for r in rows]}
+
+        if len(parts) == 3 and parts[0] == "emoticons" and parts[2] == "delete" and P:
+            u = self.user()
+            db.execute("UPDATE emoticons SET deleted=1 WHERE id=? AND user_id=?", (int(parts[1]), u["id"]))
+            return {"ok": True}
+
+        # ── 팬 ──
+        if parts == ["idols"]:
+            u = self.user()
+            idols = db.execute("SELECT * FROM idols ORDER BY status='banned', id").fetchall()
+            return {"idols": [idol_view(i, u["id"], t) for i in idols], "now": t}
+
+        if len(parts) >= 2 and parts[0] == "idols" and parts[1].isdigit():
+            u = self.user("fan")
+            idol = db.execute("SELECT * FROM idols WHERE id=?", (int(parts[1]),)).fetchone()
+            if not idol:
+                raise ApiError(404, "존재하지 않는 아티스트입니다.")
+            action = parts[2] if len(parts) > 2 else ""
+            active_sub = db.execute("SELECT * FROM subscriptions WHERE user_id=? AND idol_id=? AND status='active' "
+                                    "AND expires_at>?", (u["id"], idol["id"], t)).fetchone()
+
+            if action == "":
+                return {"idol": idol_view(idol, u["id"], t), "now": t}
+            if action == "subscribe" and P:
+                if idol["status"] != "active":
+                    raise ApiError(403, "정지된 아티스트는 구독할 수 없습니다.")
+                if active_sub:
+                    raise ApiError(409, "이미 구독 중입니다.")
+                days = policy()["sub_days"]
+                # 실제 서비스: 여기서 PG 결제 승인 후 기록
+                db.execute("INSERT INTO subscriptions(user_id,idol_id,amount,started_at,expires_at) VALUES (?,?,?,?,?)",
+                           (u["id"], idol["id"], idol["price"], t, t + days * DAY))
+                notify(u["id"], f"'{idol['name']}' 구독을 시작했어요. ({idol['price']:,}원 / {days}일)", t)
+                return {"ok": True}
+            if action == "unsubscribe" and P:
+                db.execute("UPDATE subscriptions SET status='cancelled', ended_at=? WHERE user_id=? AND idol_id=? "
+                           "AND status='active'", (t, u["id"], idol["id"]))
+                return {"ok": True}
+            if action == "messages":
+                if not db.execute("SELECT 1 FROM subscriptions WHERE user_id=? AND idol_id=?",
+                                  (u["id"], idol["id"])).fetchone():
+                    raise ApiError(403, "구독 후 메시지를 볼 수 있습니다.")
+                rows = db.execute("SELECT * FROM messages WHERE idol_id=? AND (sender='idol' OR (sender='fan' AND user_id=?)) "
+                                  "ORDER BY created_at, id", (idol["id"], u["id"])).fetchall()
+                room = fan_room(u, idol, t)
+                return {"messages": [msg_view(r, room["nickname"]) for r in rows], "room": room,
+                        "idol": idol_view(idol, u["id"], t), "now": t}
+            if action == "nickname" and P:
+                nick = (b.get("nickname") or "").strip()
+                if not 1 <= len(nick) <= 10:
+                    raise ApiError(400, "닉네임은 1~10자로 입력하세요.")
+                db.execute("INSERT OR REPLACE INTO fan_profiles(user_id,idol_id,nickname) VALUES (?,?,?)",
+                           (u["id"], idol["id"], nick))
+                return {"ok": True}
+            if action == "reply" and P:
+                if idol["status"] != "active":
+                    raise ApiError(403, "정지된 아티스트에게는 메시지를 보낼 수 없습니다.")
+                if not active_sub:
+                    raise ApiError(403, "구독 중일 때만 보낼 수 있어요.")
+                kind, content, eid = parse_message(b, u)
+                room = fan_room(u, idol, t)
+                if room["replies_left"] <= 0:
+                    raise ApiError(429, "아티스트의 다음 메시지가 오면 다시 답장할 수 있어요.")
+                if kind == "text" and len(content) > room["reply_limit"]:
+                    raise ApiError(400, f"지금은 {room['reply_limit']}자까지 보낼 수 있어요. (구독일이 늘수록 늘어나요)")
+                db.execute("INSERT INTO messages(idol_id,sender,user_id,kind,content,emoticon_id,char_count,created_at) "
+                           "VALUES (?,?,?,?,?,?,?,?)", (idol["id"], "fan", u["id"], kind, content, eid, 0, t))
+                if is_demo_idol(idol["id"]):
+                    threading.Timer(AUTO_REPLY_DELAY + secrets.randbelow(15) / 10, auto_reply,
+                                    args=(idol["id"], kind, content)).start()
+                return {"ok": True}
+
+        # ── 아이돌 ──
+        if parts and parts[0] == "idol":
+            u = self.user("idol")
+            idol = db.execute("SELECT * FROM idols WHERE id=?", (u["idol_id"],)).fetchone()
+            if not idol or idol["status"] != "active":
+                raise ApiError(403, "정지된 아티스트 계정입니다.")
+            if parts == ["idol", "home"]:
+                rows = db.execute("SELECT m.*, COALESCE(fp.nickname, us.display_name, us.username) fan_name, "
+                                  "(us.avatar IS NOT NULL) fan_has_avatar, us.avatar_ver fan_avatar_ver FROM messages m "
+                                  "LEFT JOIN users us ON us.id=m.user_id "
+                                  "LEFT JOIN fan_profiles fp ON fp.user_id=m.user_id AND fp.idol_id=m.idol_id "
+                                  "WHERE m.idol_id=? "
+                                  "ORDER BY m.created_at, m.id", (idol["id"],)).fetchall()
+                fan_today = db.execute("SELECT COUNT(DISTINCT user_id) c FROM messages WHERE idol_id=? AND sender='fan' "
+                                       "AND created_at>?", (idol["id"], t - DAY)).fetchone()["c"]
+                return {"idol": idol_view(idol, None, t), "messages": [msg_view(r) for r in rows[-500:]],
+                        "fans_today": fan_today, "nick_token": NICK_TOKEN, "now": t}
+            if parts == ["idol", "post"] and P:
+                kind, content, eid = parse_message(b, u)
+                cc = count_chars(content) if kind == "text" else 0
+                db.execute("INSERT INTO messages(idol_id,sender,user_id,kind,content,emoticon_id,char_count,created_at) "
+                           "VALUES (?,?,?,?,?,?,?,?)", (idol["id"], "idol", u["id"], kind, content, eid, cc, t))
+                return {"ok": True, "char_count": cc}
+
+        # ── 관리자 ──
+        if parts == ["admin", "switch"] and P:
+            # 관리자 빠른 계정 전환: 팬 화면(관리자 전용 팬 계정) 또는 특정 아티스트 계정으로 바로 진입
+            self.user("admin")
+            target = b.get("target")
+            if target == "fan":
+                fan_name = ADMIN_EMAIL.split("@")[0] + "_fan"
+                row = db.execute("SELECT id FROM users WHERE username=?", (fan_name,)).fetchone()
+                uid = row["id"] if row else make_user(fan_name, None, display="관리자(팬 보기)", t=t)
+                attach_demo(uid, t)
+            else:
+                row = db.execute("SELECT u.id FROM users u JOIN idols i ON i.id=u.idol_id "
+                                 "WHERE u.role='idol' AND i.id=? AND i.status='active'", (int(target or 0),)).fetchone()
+                if not row:
+                    raise ApiError(404, "전환할 수 있는 활동 중 아티스트가 아닙니다.")
+                uid = row["id"]
+            return {"token": new_session(uid)}
+
+        if parts and parts[0] == "admin":
+            self.user("admin")
+            return self.admin_api(parts[1:], P, b, t)
+
+        raise ApiError(404, "없는 API입니다.")
+
+    def admin_api(self, parts, P, b, t):
+        if parts == ["overview"]:
+            q = lambda sql, *a: db.execute(sql, a).fetchone()[0]  # noqa
+            idols = [idol_view(i, None, t) for i in db.execute("SELECT * FROM idols ORDER BY status, id").fetchall()]
+            for i in idols:
+                acc = db.execute("SELECT username FROM users WHERE role='idol' AND idol_id=?", (i["id"],)).fetchone()
+                i["login_id"] = acc["username"] if acc else None
+            agencies = []
+            for a in db.execute("SELECT * FROM agencies ORDER BY status, id").fetchall():
+                agencies.append({**dict(a), "idols": q("SELECT COUNT(*) FROM idols WHERE agency_id=?", a["id"])})
+            users = [dict(r) for r in db.execute(
+                "SELECT u.id, u.username, u.display_name, u.provider, u.created_at, "
+                "(SELECT COUNT(*) FROM subscriptions s WHERE s.user_id=u.id AND s.status='active') subs "
+                "FROM users u WHERE role='fan' ORDER BY u.id DESC LIMIT 200").fetchall()]
+            return {
+                "now": t, "offset_days": float(setting("time_offset", 0)) / DAY, "policy": policy(),
+                "dev_mode": DEV_MODE,
+                "stats": {
+                    "fans": q("SELECT COUNT(*) FROM users WHERE role='fan'"),
+                    "active_subs": q("SELECT COUNT(*) FROM subscriptions WHERE status='active'"),
+                    "revenue": q("SELECT COALESCE(SUM(amount),0) FROM subscriptions WHERE status='active'"),
+                    "refunded": q("SELECT COALESCE(SUM(amount),0) FROM refunds"),
+                    "idols_active": q("SELECT COUNT(*) FROM idols WHERE status='active'"),
+                    "idols_banned": q("SELECT COUNT(*) FROM idols WHERE status='banned'"),
+                    "messages_today": q("SELECT COUNT(*) FROM messages WHERE created_at>?", t - DAY),
+                },
+                "idols": idols, "agencies": agencies, "users": users,
+                "audit": [dict(r) for r in db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100").fetchall()],
+            }
+        if parts == ["policy"] and P:
+            for k in DEFAULT_POLICY:
+                v = int(b.get(k, 0))
+                if not 1 <= v <= 10000:
+                    raise ApiError(400, "정책 값이 올바르지 않습니다.")
+                set_setting(k, v)
+            audit(f"[정책 변경] {policy()}", t)
+            return {"ok": True}
+        if parts == ["idols"] and P:
+            name = (b.get("name") or "").strip()
+            login = (b.get("login_id") or "").strip()
+            pw = b.get("password") or ""
+            if not name or not re.fullmatch(r"[A-Za-z0-9_]{3,20}", login) or len(pw) < 4:
+                raise ApiError(400, "이름, 로그인 ID(영문/숫자 3~20자), 비밀번호(4자 이상)를 확인하세요.")
+            if db.execute("SELECT 1 FROM users WHERE username=?", (login,)).fetchone():
+                raise ApiError(409, "이미 사용 중인 로그인 ID입니다.")
+            agency_id = None
+            agency_name = (b.get("agency") or "").strip()
+            if agency_name:
+                ag = db.execute("SELECT * FROM agencies WHERE name=?", (agency_name,)).fetchone()
+                if ag and ag["status"] == "banned":
+                    raise ApiError(403, "영구 정지된 소속사에는 아티스트를 등록할 수 없습니다.")
+                agency_id = ag["id"] if ag else db.execute("INSERT INTO agencies(name) VALUES (?)",
+                                                           (agency_name,)).lastrowid
+            color = b.get("color") if re.fullmatch(r"#[0-9a-fA-F]{6}", b.get("color") or "") else "#8b5cf6"
+            iid = db.execute("INSERT INTO idols(name,agency_id,price,color,joined_at) VALUES (?,?,?,?,?)",
+                             (name, agency_id, max(0, int(b.get("price") or 4500)), color, t)).lastrowid
+            make_user(login, pw, role="idol", idol_id=iid, display=name, t=t)
+            audit(f"[등록] 아티스트 '{name}' ({agency_name or '개인'})", t)
+            return {"ok": True}
+        if len(parts) == 3 and parts[0] == "idols" and parts[2] == "ban" and P:
+            idol = db.execute("SELECT * FROM idols WHERE id=? AND status='active'", (int(parts[1]),)).fetchone()
+            if not idol:
+                raise ApiError(404, "활성 아티스트가 아닙니다.")
+            ban_idols([idol], {idol["id"]: "관리자 수동 정지: " + ((b.get("reason") or "").strip() or "운영정책 위반")}, t)
+            return {"ok": True}
+        if len(parts) == 3 and parts[0] == "agencies" and parts[2] == "ban" and P:
+            ag = db.execute("SELECT * FROM agencies WHERE id=? AND status='active'", (int(parts[1]),)).fetchone()
+            if not ag:
+                raise ApiError(404, "활성 소속사가 아닙니다.")
+            ban_agency(ag["id"], "관리자 수동 정지: " + ((b.get("reason") or "").strip() or "운영정책 위반"), t)
+            return {"ok": True}
+        if parts == ["advance"] and P and DEV_MODE:
+            set_setting("time_offset", float(setting("time_offset", 0)) + float(b.get("days", 1)) * DAY)
+            db.commit()
+            return {"ok": True, "punished": enforce()}
+        if parts == ["reset"] and P and DEV_MODE:
+            for tb in ("settings", "agencies", "idols", "subscriptions", "refunds", "messages", "notifications", "audit"):
+                db.execute(f"DELETE FROM {tb}")
+            db.execute("DELETE FROM fan_profiles")
+            db.execute("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE role='idol')")
+            db.execute("DELETE FROM users WHERE role='idol'")
+            db.commit()
+            seed()
+            for uname in (DEMO_FAN, ADMIN_EMAIL.split("@")[0] + "_fan"):
+                row = db.execute("SELECT id FROM users WHERE username=?", (uname,)).fetchone()
+                if row:
+                    attach_demo(row["id"], now())
+            return {"ok": True}
+        raise ApiError(404, "없는 API입니다.")
+
+
+def main():
+    init_db()
+    url = f"http://localhost:{PORT}"
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    except OSError:
+        print(f"이미 실행 중입니다 -> {url}")
+        if "--open" in sys.argv:
+            webbrowser.open(url + ("/#demo" if "--demo" in sys.argv else ""))
+        return
+    threading.Thread(target=enforcer_loop, daemon=True).start()
+    p = policy()
+    print("=" * 52)
+    print(f"  Pulse 서버 실행 중  ->  {url}")
+    print(f"  정책: {p['window_days']}일 / {p['min_chars']}자   DEV_MODE={DEV_MODE}")
+    print(f"  관리자: {ADMIN_EMAIL} / admin1234")
+    print("  아이돌: harin, seojun, yuna, gio / 1234")
+    print("  이 창을 닫으면 서버가 종료됩니다.")
+    print("=" * 52)
+    if "--open" in sys.argv:
+        target = url + ("/#demo" if "--demo" in sys.argv else "")
+        threading.Timer(0.8, lambda: webbrowser.open(target)).start()
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

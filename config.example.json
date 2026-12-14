@@ -1,0 +1,7 @@
+{
+  "base_url": "http://localhost:8000",
+  "admin_email": "eunyool100208@gmail.com",
+  "kakao":  { "client_id": "카카오 REST API 키", "client_secret": "" },
+  "naver":  { "client_id": "네이버 Client ID", "client_secret": "네이버 Client Secret" },
+  "google": { "client_id": "구글 OAuth 클라이언트 ID", "client_secret": "구글 OAuth 클라이언트 보안 비밀" }
+}
