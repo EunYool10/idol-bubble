@@ -1,8 +1,7 @@
 # Pulse — 잠수 없는 아이돌 프라이빗 메시지
 
 ## 시연 버전
-- 인터넷: https://pulse-4xco.onrender.com/#demo (한동안 접속이 없었으면 첫 화면이 뜨는 데 1분쯤 걸리니 미리 열어 두기)
-
+- 인터넷: https://pulse-4xco.onrender.com/#demo
 ## 제작 사유
 학교에서 프로젝트로 인해서 만들게 되었음
 
