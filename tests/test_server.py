@@ -14,16 +14,21 @@ import zlib
 
 _TMP = tempfile.mkdtemp()
 os.environ["DB_PATH"] = os.path.join(_TMP, "test.db")
-os.environ["DEV_MODE"] = "1"
+os.environ["APP_MODE"] = "development"
+os.environ["ADMIN_PASSWORD"] = "test-admin-pass-2026"   # 기본 관리자 비밀번호는 없어졌다 (환경변수 필수)
+os.environ["PBKDF2_ITERATIONS"] = "1000"                # 테스트 속도용
 os.environ["AUTO_REPLY_DELAY"] = "0.1"
 os.environ["AUTO_REPLY_ALL"] = "0"
 os.environ["PORT"] = "8799"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pg_reset  # noqa: E402,F401  (TEST_DATABASE_URL 이 있으면 PostgreSQL 로 시험)
 
 import server  # noqa: E402
+from pulse.security import limiter  # noqa: E402
 
 BASE = "http://127.0.0.1:8799"
-ADMIN = (server.ADMIN_EMAIL, "admin1234")
+ADMIN = (server.ADMIN_EMAIL, os.environ["ADMIN_PASSWORD"])
+FAN_PW = "fanpass2026"                                   # 비밀번호 정책: 8자 이상, 영문+숫자
 
 
 def call(path, body=None, token=None):
@@ -55,6 +60,7 @@ class PulseTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         server.init_db()
+        limiter.enabled = False                              # 요청 속도 제한은 test_features 에서 따로 시험
         cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 8799), server.Handler)
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
 
@@ -68,9 +74,9 @@ class PulseTest(unittest.TestCase):
         self.ids = {i["name"]: i["id"] for i in ok("/idols", token=self.admin)["idols"]}
 
     def fan(self, name):
-        code, data = call("/signup", {"username": name, "password": "1234"})
+        code, data = call("/signup", {"username": name, "password": FAN_PW})
         if code == 409:
-            data = ok("/login", {"username": name, "password": "1234"})
+            data = ok("/login", {"username": name, "password": FAN_PW})
         return data["token"]
 
     def idol(self, login):
@@ -166,7 +172,7 @@ class PulseTest(unittest.TestCase):
         for role in ("fan", "idol", "admin"):
             tok = ok("/auth/demo-as", {"role": role})["token"]
             roles[role] = ok("/me", token=tok)
-        self.assertEqual(roles["fan"]["username"], "demo")
+        self.assertTrue(roles["fan"]["username"].startswith("demo"))   # 방문자마다 따로 만든 시연 팬 계정
         self.assertEqual((roles["idol"]["role"], roles["idol"]["name"]), ("idol", "중순"))
         self.assertEqual(roles["admin"]["role"], "admin")
         self.assertEqual(call("/auth/demo-as", {"role": "x"})[0], 400)
@@ -272,8 +278,8 @@ class PulseTest(unittest.TestCase):
         self.assertEqual(ok("/me", token=idol_tok)["role"], "idol")
         ok(f"/admin/idols/{self.ids['지오']}/ban", {"reason": "테스트"}, self.admin)
         self.assertEqual(call("/admin/switch", {"target": self.ids["지오"]}, self.admin)[0], 404)
-        ok("/admin/idols", {"name": "새별", "agency": "", "price": 3000, "login_id": "newstar", "password": "1234"}, self.admin)
-        self.assertEqual(ok("/me", token=self.idol("newstar"))["name"], "새별")
+        ok("/admin/idols", {"name": "새별", "agency": "", "price": 3000, "login_id": "newstar", "password": "Starlight-2026"}, self.admin)
+        self.assertEqual(ok("/me", token=ok("/login", {"username": "newstar", "password": "Starlight-2026"})["token"])["name"], "새별")
 
     def test_profile_and_password(self):
         f = self.fan("fan_profile")
@@ -283,9 +289,9 @@ class PulseTest(unittest.TestCase):
         self.assertEqual((me["name"], me["bio"]), ("새이름", "안녕"))
         with urllib.request.urlopen(BASE + me["avatar"]) as r:
             self.assertEqual(r.headers["Content-Type"], "image/jpeg")
-        self.assertEqual(call("/password", {"current": "nope", "new": "abcdef"}, f)[0], 400)
-        ok("/password", {"current": "1234", "new": "abcdef"}, f)
-        ok("/login", {"username": "fan_profile", "password": "abcdef"})
+        self.assertEqual(call("/password", {"current": "nope", "new": "abcdef12"}, f)[0], 400)
+        ok("/password", {"current": FAN_PW, "new": "abcdef12"}, f)
+        ok("/login", {"username": "fan_profile", "password": "abcdef12"})
 
 
 if __name__ == "__main__":
