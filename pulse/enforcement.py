@@ -173,26 +173,26 @@ def warn_idol(idol, act, t):
     acc = db.one("SELECT id FROM users WHERE role='idol' AND idol_id=?", idol["id"])
     if not acc:
         return
-    for hours in config.WARN_HOURS:
-        if left < hours * 3600:
-            notify(acc["id"], f"{fmt_date(act['deadline'])}까지 {act['need']}자를 더 쓰지 않으면 계정이 정지되고 구독료가 "
-                              f"모두 환불돼요.", t, kind="warning", dedupe=f"warn{hours}:{int(act['deadline'])}")
-            break
+    due = [h for h in config.WARN_HOURS if left < h * 3600]
+    if due:
+        hours = min(due)               # 가장 가까운 단계 하나만 (48시간 → 24시간 순서로 한 번씩)
+        notify(acc["id"], f"{fmt_date(act['deadline'])}까지 {act['need']}자를 더 쓰지 않으면 계정이 정지되고 구독료가 "
+                          f"모두 환불돼요.", t, kind="warning", dedupe=f"warn{hours}:{int(act['deadline'])}")
 
 
 def expire_subscriptions(t):
     for s in db.all("SELECT s.*, i.name idol_name FROM subscriptions s JOIN idols i ON i.id=s.idol_id "
                     "WHERE s.status='active' AND s.expires_at<=?", t):
         db.run("UPDATE subscriptions SET status='expired', ended_at=expires_at WHERE id=?", s["id"])
-    # 만료 알림: 다음 이용권이 없는 구독만
-    for days in config.EXPIRY_NOTICE_DAYS:
-        rows = db.all("SELECT s.*, i.name idol_name FROM subscriptions s JOIN idols i ON i.id=s.idol_id "
-                      "WHERE s.status='active' AND s.started_at<=? AND s.expires_at>? AND s.expires_at<=? "
-                      "AND NOT EXISTS (SELECT 1 FROM subscriptions n WHERE n.renewed_from=s.id AND n.status='active')",
-                      t, t, t + days * DAY)
-        for s in rows:
-            notify(s["user_id"], f"'{s['idol_name']}' 구독이 {fmt_date(s['expires_at'])}에 끝나요.", t,
-                   kind="expiry", link=f"room:{s['idol_id']}", dedupe=f"exp{days}:{s['id']}")
+    # 만료 알림: 다음 이용권이 없는 구독만, 가장 가까운 단계 하나만 (3일 전 → 1일 전)
+    rows = db.all("SELECT s.*, i.name idol_name FROM subscriptions s JOIN idols i ON i.id=s.idol_id "
+                  "WHERE s.status='active' AND s.started_at<=? AND s.expires_at>? AND s.expires_at<=? "
+                  "AND NOT EXISTS (SELECT 1 FROM subscriptions n WHERE n.renewed_from=s.id AND n.status='active')",
+                  t, t, t + max(config.EXPIRY_NOTICE_DAYS) * DAY)
+    for s in rows:
+        days = min(d for d in config.EXPIRY_NOTICE_DAYS if s["expires_at"] - t <= d * DAY)
+        notify(s["user_id"], f"'{s['idol_name']}' 구독이 {fmt_date(s['expires_at'])}에 끝나요.", t,
+               kind="expiry", link=f"room:{s['idol_id']}", dedupe=f"exp{days}:{s['id']}")
 
 
 def housekeep(t):

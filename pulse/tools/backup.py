@@ -37,14 +37,20 @@ def export_data(database=None):
 
 
 def import_data(data, database=None, allow_nonempty=False):
-    from ..db import db as default
     from ..schema import TABLE_ORDER, migrate
     if data.get("format") != FORMAT:
         raise SystemExit("백업 파일 형식이 다릅니다.")
-    d = database or default
     from .. import db as dbmod
-    if database is not None:
-        dbmod.use(database)
+    before = dbmod.current()
+    d = database or before
+    dbmod.use(d)
+    try:
+        return _import(data, d, allow_nonempty, migrate, TABLE_ORDER)
+    finally:
+        dbmod.use(before)
+
+
+def _import(data, d, allow_nonempty, migrate, TABLE_ORDER):
     migrate()
     if not allow_nonempty:
         for table in ("users", "idols", "messages"):

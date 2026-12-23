@@ -68,7 +68,7 @@ def login(ctx):
         limiter.fail(username)
         if u and u["role"] == "admin":
             audit("[관리자 로그인 실패]", ctx.t, action="admin_login_fail", ip=ctx.ip)
-        raise ApiError(401, "아이디 또는 비밀번호가 올바르지 않습니다.", "bad_login")
+        raise ApiError(401, "아이디 또는 비밀번호가 올바르지 않습니다.", "bad_login", keep=True)
     limiter.success(username)
     if (u.get("pw_iter") or 0) < config.PBKDF2_ITERATIONS and not u.get("is_demo"):
         set_password(u["id"], pw)          # 예전 방식으로 저장된 비밀번호는 로그인할 때 더 강하게 다시 저장
@@ -78,7 +78,7 @@ def login(ctx):
         if not idol or idol["status"] != "active":
             # 정지된 아티스트: 정지 사유 확인과 이의제기만 할 수 있는 하루짜리 로그인
             token = create_session(u["id"], ctx.ip, ctx.h.headers.get("User-Agent"), scope="appeal", days=1)
-            raise ApiError(403, "영구 정지된 아티스트 계정입니다.", "idol_banned",
+            raise ApiError(403, "영구 정지된 아티스트 계정입니다.", "idol_banned", keep=True,
                            extra={"appeal_token": token, "ban": {"reason": idol["ban_reason"] if idol else "",
                                                                  "banned_at": idol["banned_at"] if idol else None}})
     if u["role"] == "admin":

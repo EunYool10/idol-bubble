@@ -193,9 +193,8 @@ def as_text(v, name, lo, hi):
         v = ""
     if not isinstance(v, str):
         raise ApiError(400, f"{name}이 올바르지 않습니다.", "bad_input")
-    v = v.strip()
-    # 화면을 깨뜨리는 제어 문자 제거 (줄바꿈·탭은 둠)
-    v = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", v)
+    # 화면을 깨뜨리는 제어 문자 · 글자 방향 바꾸기 · 보이지 않는 글자 제거 (줄바꿈·탭, 이모지 잇기 글자는 둠)
+    v = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069\u200b\u2060\ufeff]", "", v).strip()
     if not lo <= len(v) <= hi:
         raise ApiError(400, f"{name}은 {lo}~{hi}자로 입력하세요." if lo else f"{name}은 {hi}자까지 입력할 수 있어요.", "bad_input")
     return v

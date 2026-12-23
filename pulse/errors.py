@@ -2,8 +2,10 @@
 
 
 class ApiError(Exception):
-    def __init__(self, status, message, code=None, headers=None, extra=None):
+    def __init__(self, status, message, code=None, headers=None, extra=None, keep=False):
+        """keep=True: 오류로 답하더라도 그 전까지 DB에 쓴 것(로그인 실패 기록, 이의제기용 로그인 등)은 저장한다"""
         super().__init__(message)
+        self.keep = keep
         self.status = status
         self.code = status        # 예전 이름 호환
         self.msg = message

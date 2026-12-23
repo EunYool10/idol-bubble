@@ -298,6 +298,13 @@ class Handler(BaseHTTPRequestHandler):
                             raise ApiError(403, "정지된 계정은 이의제기만 할 수 있어요.", "appeal_only")
                     result = fn(ctx, *groups)
                     db.commit()
+                except ApiError as e:
+                    if e.keep:
+                        db.commit()
+                    else:
+                        db.rollback()
+                        events.discard()
+                    raise
                 except BaseException:
                     db.rollback()
                     events.discard()

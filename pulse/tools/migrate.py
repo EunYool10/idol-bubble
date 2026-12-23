@@ -23,10 +23,14 @@ def migrate(sqlite_path, pg_url, verbose=True):
     tmp = os.path.join(tempfile.mkdtemp(), "copy.db")
     shutil.copyfile(sqlite_path, tmp)
     src = Database(path=tmp)
+    before = dbmod._Proxy._current
     dbmod.use(src)
-    schema_migrate()                     # 예전 구조였다면 복사본에서 최신 구조로
-    data = export_data(src)
-    src.close()
+    try:
+        schema_migrate()                 # 예전 구조였다면 복사본에서 최신 구조로
+        data = export_data(src)
+    finally:
+        src.close()
+        dbmod.use(before)
     if pg_url.startswith("postgres://"):
         pg_url = "postgresql://" + pg_url[len("postgres://"):]
     dst = Database(url=pg_url)

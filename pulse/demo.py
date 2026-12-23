@@ -334,9 +334,10 @@ def purge_demo_world():
 
 def refresh(t):
     """시연 서버: 시연 데이터를 처음 상태로 (방문자가 시연 아티스트로 쓴 글 · 정지 결과도 함께 정리)"""
+    from .accounts import admin_fan_name
     purge_demo_world()
     seed(t)
-    fan = db.one("SELECT id FROM users WHERE username=?", __import__("pulse.accounts", fromlist=["x"]).admin_fan_name())
+    fan = db.one("SELECT id FROM users WHERE username=?", admin_fan_name())
     if fan:
         attach_demo(fan["id"], t)
     set_setting("demo_refreshed_at", time.time())

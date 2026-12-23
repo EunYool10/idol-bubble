@@ -170,4 +170,6 @@ def use(database):
 
 
 def current():
-    return db.__getattr__("conn") and _Proxy._current
+    if _Proxy._current is None:
+        _Proxy._current = open_default()
+    return _Proxy._current

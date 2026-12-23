@@ -3,7 +3,6 @@ import base64
 import re
 
 from .. import chat, config, media
-from ..core import fmt_date
 from ..db import db
 from ..errors import ApiError
 from ..moderation import mask_bad
@@ -169,6 +168,3 @@ def delete_emoticon(ctx, eid):
     u = ctx.need()
     db.run("UPDATE emoticons SET deleted=1 WHERE id=? AND user_id=?", int(eid), u["id"])
     return {}
-
-
-__all__ = ["fmt_date"]
