@@ -17,7 +17,8 @@ NICK_TOKEN = "{닉네임}"
 
 # ───────────── 설정 · 시간 ─────────────
 def setting(key, default=None):
-    row = db.one("SELECT value FROM settings WHERE key=?", key)
+    with LOCK:                     # 요청 시작(시간 계산)처럼 잠금 밖에서 불릴 때도 연결을 혼자 쓰게
+        row = db.one("SELECT value FROM settings WHERE key=?", key)
     return row["value"] if row else default
 
 

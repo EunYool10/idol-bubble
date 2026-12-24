@@ -138,6 +138,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Strict-Transport-Security", "max-age=31536000")
 
     def send_bytes(self, status, body, ctype, headers=None, cookies=None):
+        self.drain_body()
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -173,8 +174,25 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise ApiError(400, "잘못된 요청 형식입니다.")
         if n > limit:
+            self.close_connection = True          # 읽지 않은 본문이 남으므로 이 연결은 응답 뒤 닫는다
             raise ApiError(413, "요청이 너무 큽니다.", "too_large")
+        self._body_done = True
         return self.rfile.read(n) if n else b""
+
+    def drain_body(self):
+        """본문을 읽기 전에 응답하는 경우(없는 API · 권한 없음 등) 남은 본문을 마저 읽는다.
+        그대로 두면 연결이 끊기며 상대가 응답을 못 받는 일이 생긴다."""
+        if getattr(self, "_body_done", False) or self.close_connection:
+            return
+        self._body_done = True
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except (ValueError, TypeError):
+            n = 0
+        if 0 < n <= 2_300_000:
+            self.rfile.read(n)
+        elif n:
+            self.close_connection = True
 
     def read_json(self):
         raw = self.read_body(2_300_000)
@@ -240,6 +258,7 @@ class Handler(BaseHTTPRequestHandler):
     do_DELETE = do_PATCH = do_OPTIONS = do_PUT
 
     def dispatch(self, method):
+        self._body_done = False
         url = urlparse(self.path)
         path = url.path
         try:

@@ -6,6 +6,7 @@ on:
 
 jobs:
   test:
+    name: 시험 (SQLite)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,10 +15,46 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Python 문법 검사
-        run: python -m py_compile server.py
-      - name: 프론트엔드 JS 문법 검사
-        run: node --check static/app.js
-      - name: 서버 통합 테스트
+        run: python -m compileall -q server.py pulse tests
+      - name: 화면 JS 문법 검사
+        run: |
+          for f in static/js/*.js static/js/views/*.js; do
+            cp "$f" "$RUNNER_TEMP/check.mjs"
+            node --check "$RUNNER_TEMP/check.mjs" || { echo "문법 오류: $f"; exit 1; }
+          done
+      - name: 서버 시험
+        run: python -m unittest discover -s tests -v
+
+  test-postgres:
+    name: 시험 (PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/pulse_test
+      TEST_MIGRATE_URL: postgresql://postgres:postgres@127.0.0.1:5432/pulse_mig
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 패키지 설치
+        run: pip install -r requirements.txt
+      - name: 시험용 데이터베이스 만들기
+        run: |
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE pulse_test"
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE pulse_mig"
+      - name: 서버 시험
         run: python -m unittest discover -s tests -v

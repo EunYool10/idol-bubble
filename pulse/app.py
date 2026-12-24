@@ -46,10 +46,8 @@ def main(argv=None):
     except OSError:
         print(f"이미 실행 중입니다 -> {url}")
         if "--open" in argv:
-            webbrowser.open(url + ("/#demo" if "--demo" in argv else ""))
+            webbrowser.open(url + ("/demo" if "--demo" in argv else ""))
         return
-    from .enforcement import enforcer_loop
-    threading.Thread(target=enforcer_loop, daemon=True).start()
     from .core import policy
     p = policy()
     line = "=" * 56
@@ -64,7 +62,9 @@ def main(argv=None):
         print("  견본 아티스트: harin, seojun, yuna, gio / 1234")
     print("  이 창을 닫으면 서버가 종료됩니다.")
     print(line)
+    from .enforcement import enforcer_loop
+    threading.Thread(target=enforcer_loop, daemon=True).start()     # 위의 DB 읽기가 끝난 뒤에 시작 (연결 하나를 같이 씀)
     if "--open" in argv:
-        target = url + ("/#demo" if "--demo" in argv else "")
+        target = url + ("/demo" if "--demo" in argv else "")
         threading.Timer(0.8, lambda: webbrowser.open(target)).start()
     server.serve_forever()

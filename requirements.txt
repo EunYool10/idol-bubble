@@ -1,0 +1,2 @@
+# PostgreSQL을 쓸 때만 필요 (DATABASE_URL 이 없으면 표준 라이브러리 SQLite로 동작)
+psycopg[binary]>=3.2,<4

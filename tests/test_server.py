@@ -85,7 +85,7 @@ class PulseTest(unittest.TestCase):
     # ── 기본 ──
     def test_static_and_policy(self):
         with urllib.request.urlopen(BASE + "/") as r:
-            self.assertIn(b"app.js", r.read())
+            self.assertIn(b"/js/main.js", r.read())
         p = ok("/policy")
         self.assertEqual((p["window_days"], p["min_chars"]), (7, 100))
 

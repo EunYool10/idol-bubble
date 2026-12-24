@@ -8,5 +8,6 @@ if errorlevel 1 (
   pause
   exit /b
 )
+if not defined APP_MODE set APP_MODE=development
 python server.py --open
 pause

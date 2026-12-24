@@ -78,6 +78,7 @@ def login(ctx):
         if not idol or idol["status"] != "active":
             # 정지된 아티스트: 정지 사유 확인과 이의제기만 할 수 있는 하루짜리 로그인
             token = create_session(u["id"], ctx.ip, ctx.h.headers.get("User-Agent"), scope="appeal", days=1)
+            ctx.set_session_cookie(token, 1)
             raise ApiError(403, "영구 정지된 아티스트 계정입니다.", "idol_banned", keep=True,
                            extra={"appeal_token": token, "ban": {"reason": idol["ban_reason"] if idol else "",
                                                                  "banned_at": idol["banned_at"] if idol else None}})
